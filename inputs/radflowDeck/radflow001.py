@@ -11,901 +11,517 @@
 # license in this material to reproduce, prepare derivative works, distribute copies to
 # the public, perform publicly and display publicly, and to permit others to do so.
 # ========================================================================================
+# This file was made in part with generative AI.
+"""RIOT radiation-flow problem: a SiO2 foam column, driven from one end, inside an Al
+liner/casing with a low-density cavity, loaded with V-coated glass microballoons.
+
+The geometry (foam, sleeve, casing, collar/fillet, cavity), the foam's SiO2 + trapped
+air mixture and the tabular opacities are fixed; edit the constants below to change
+them.
+
+Physics (any combination):
+
+    --rad diffusion | sn         multigroup diffusion, or S_n transport (Jacobi)
+    --ionization                 electron/ion two-temperature model; radiation couples
+                                 to the ELECTRONS (both diffusion and S_n)
+    --electron_conduction        Spitzer-Harm electron thermal conduction  } need
+    --ion_conduction             Braginskii ion thermal conduction         } --ionization
+    --viscosity                  ion (plasma) viscosity                    }
+
+    IMPORTANT -- the coordinate system is a COMPILE-TIME choice in riot
+    (PARTHENON_COORDINATES). Pick a binary that matches --dim:
+
+        --dim 3  ->  UniformCartesian    x2 = axial (y), column on x = z = 0
+                                         drive on inner_x2
+        --dim 2  ->  UniformCylindrical  x1 = R, x2 = axial      drive on inner_x2
+        --dim 1  ->  UniformCartesian    x1 = axial (centerline)  drive on inner_x1
+
+    1-D cannot use the cylindrical binary: there 1-D means x1 = R only, i.e. an
+    infinitely long column with no axial direction, so the drive face does not exist.
+    The 1-D problem is the column centerline: foam (and bubbles) only, since the
+    liner, casing and cavity never touch the axis.
+
+    In 3-D the axis is y (as in 2-D, the axial direction is mesh x2), so the z = 0 slice
+    of a 3-D run lines up with the 2-D R-y plane. 3-D uses the whole 3-D bubble pack.
+
+    Region masks receive Cartesian sample positions pos (N, 3): (x, y, z) in 3-D,
+    (R, 0, Z) in 2-D RZ and (a, 0, 0) in 1-D (see to_cartesian in
+    src/riot_pgen/regions.cpp).
+
+Usage::
+
+    python radflow001.py --dim 2 --rad sn
+    python radflow001.py --dim 3 --rad sn --nlevels 3
+    python radflow001.py --dim 2 --rad diffusion --electron_conduction --viscosity
+    python radflow001.py --dim 1 --rad sn --v_shell resolved
+    python radflow001.py --help                     # every option, with defaults
+
+Files in this folder:
+    radflow001.py                 this deck (also imported by riot at run time for the
+                                  python region masks and the drive BC)
+    bubbles.py                    builds, saves/loads and classifies the bubble set
+    random_spherical_regions.py   sphere packing and point classification
+    drive_tev.dat                 drive temperature history
 """
-RIOT radiation-flow problem: foam column with Al liner/casing and optional
-V-coated glass microballoons.
 
-Radiation transport is selectable:
-    transport = "sn"         -> S_n transport (implicit Jacobi solver)
-    transport = "diffusion"  -> multigroup diffusion + ionization/electron package
-
-Mesh refinement follows the bubble choice:
-    production_bubbles = True   -> adaptive refinement
-    production_bubbles = False  -> static refinement
-
-The thin V shell on each bubble is represented one of two ways:
-    v_shell_treatment = "smeared"   -> modest numlev; the shell is a sub-cell
-                                       volume-fraction smear (regions nlev_max = 6)
-    v_shell_treatment = "resolved"  -> numlev chosen so the finest cells are fine enough
-                                       to geometrically resolve the V shell, and cells
-                                       holding V are refined to that finest level
-
-Bubbles are realized in the 2-D RZ plane one of two ways:
-    bubble_mode = "torus"   -> centers placed in the plane and trimmed so the REVOLVED
-                               ring volume equals the requested 3-D loading
-    bubble_mode = "slice"   -> a true 3-D sphere pack; the RZ plane is a statistical
-                               cross-section of it (no trimming)
-"""
-
-import math
+import argparse
+import sys
 from itertools import count
 from pathlib import Path
 
 import numpy as np
-import riot
-import singularity_eos as seos
-from random_spherical_regions import SphericalRegions, generate_regions_in_cylinder
 
+# riot imports this file from wherever it runs; make the sibling modules importable.
+DECK_DIR = Path(__file__).resolve().parent
+if str(DECK_DIR) not in sys.path:
+    sys.path.insert(0, str(DECK_DIR))
 
-# ============================================================================
-# 1. USER TOGGLES
-# ============================================================================
-transport = "sn"                 # "sn" or "diffusion"
-production_bubbles = True       # True: real V-coated microballoons + adaptive mesh
-                                 # False: larger comparable-shell bubbles + static mesh
-bubble_scale_factor = 0.2        # only used when production_bubbles = False
+import bubbles  # noqa: E402  (pure numpy; needed at run time by the masks)
 
-# How the thin V shell is represented on the mesh:
-#   "smeared"  -> numlev = numlev_smeared; the V shell is captured as a sub-cell
-#                 volume-fraction smear (regions nlev_max = regions_nlev_max_smeared).
-#   "resolved" -> numlev is raised automatically until the finest cell puts at least
-#                 min_cells_across_v_shell cells across the V shell thickness, cells
-#                 containing V are refined to the finest level, and the region sub-cell
-#                 sampling is reduced to regions_nlev_max_resolved (the mesh itself now
-#                 carries the geometry). Much more expensive: the finest cell shrinks,
-#                 so the radiation-limited timestep shrinks by the same factor.
-v_shell_treatment = "smeared"    # "smeared" or "resolved"
-min_cells_across_v_shell = 2     # only used when v_shell_treatment = "resolved"
-numlev_resolved_override = None  # set an int to force numlev in resolved mode
+# NOTE: riot and singularity_eos are imported lazily inside make_input(). Everything at
+# module level is pure numpy, so riot can import this file cheaply at run time.
 
-include_casing = True
-include_fillet = True
-include_foam = True
-include_bubbles = True
-include_cavity = True
+# ========================================================================================
+# 1. CONSTANTS AND CATALOGS (edit here; meant to stay fixed across a suite of runs)
+# ========================================================================================
+EV_TO_K = 11604.5
 
-# Axial extent actually simulated:
-#   "full"      -> the whole column, y0 .. y1   (vertical 0 -> 1.7 mm)
-#   "drive_end" -> the drive end only, starting at y0 and running
-#                  drive_end_height, snapped so the cells come out exactly square
-# The part geometry, the foam-column volume and the bubble realization are ALWAYS
-# defined on the full y0..y1 column, so shortening the domain changes neither the
-# bubble volume fraction nor the bubble positions in the retained part (same seed).
-axial_extent = "full"            # "full" or "drive_end"
-drive_end_height = 0.12          # cm, target height for "drive_end" (~1.2 mm)
+# ---- Ambient state ----
+# EVERY region -- solids and all the gas (foam pores, bubble voids, cavity, background)
+# -- starts at the same pressure p0 (--p0) and temperature T0; the EOS sets each
+# density. The gas density scales with p0 at fixed T0, so a low p0 makes all of it
+# vacuum-like together: air at 300 K is ~1.2e-3 g/cc at 1 atm, ~1.2e-6 at 1e3 dyn/cm^2.
+# The foam stays at RHO_FOAM_TARGET bulk density (almost pure SiO2 at low p0).
+P0 = 1e3                 # dyne/cm^2 (~1 mbar; 1 atm = 1.01325e6)
+T0 = 300.0               # K
+RHO_FOAM_TARGET = 0.06   # g/cc, homogenized foam (SiO2 + trapped air) bulk density
 
-# Inclusion (microballoon) loading. Its meaning depends on bubble_mode (below):
-#   "torus" -> the RING volume fraction of the foam column (each 2-D circle is
-#              revolved about the axis into a torus)
-#   "slice" -> the 3-D SPHERE packing fraction of the foam column
-inclusion_volume_fraction = 0.025     # valid range: 0.025 - 0.077
-
-# How bubbles are realized in the 2-D RZ plane:
-#   "torus" -> centers generated in the plane (dimension=2) and trimmed until the
-#              REVOLVED ring volume equals inclusion_volume_fraction of the foam
-#              column. Preserves the 3-D loading the solver sees (~41 bubbles for
-#              production bubbles at 2.5%), but each circle stands for many spheres.
-#   "slice" -> a true 3-D sphere pack at inclusion_volume_fraction (dimension=3,
-#              ~3500 spheres for production bubbles at 2.5%). The solver only samples
-#              the y = 0 plane, so you get a statistical cross-section: ~60
-#              polydisperse circles at R > 0. Nothing is trimmed, so the revolved
-#              volume fraction the solver actually sees scatters about the target
-#              and changes with bubble_seed.
-bubble_mode = "torus"            # "torus" or "slice"
-
-# Diffusion only: use an analytic electron EOS instead of the ion EOS
-analytic_electrons = False
-
-# Opacity source for the air trapped inside the foam ("foam_air" material)
-#   "scsio2" -> foam opacity   |   "air" -> regular air opacity
-foam_air_opacity_source = "scsio2"
-
-# ---- Opacity models (per material; unlisted materials use the defaults) ----
-#   absorption : "table" | "powerlaw"  (kappa = kappa0 * rho^Rhopower * T^Tpower)
-#   scattering : "none" | "constant" | "table"
-default_opacity_model = "table"
-default_scattering_model = "table"
-default_scattering_kappa = 0.3   # cm^2/g, used by "constant" scattering
-
-opacity_model = {
-    "air":      "table",
-    "foam":     "table",
-    "foam_air": "table",
-    "v":        "table",
-    "glass":    "table",
-    "al":       "table",
-    "al_liner": "table",
-}
-scattering_model = {
-    "air":      "table",
-    "foam":     "table",
-    "foam_air": "table",
-    "v":        "table",
-    "glass":    "table",
-    "al":       "table",
-    "al_liner": "table",
-}
-scattering_kappa = {
-}
-
-# EOS table (SESAME, Spiner format). Use an ABSOLUTE path: a bare filename is resolved
-# against the directory you launch from, both here and when riot reads the input file.
-EOS_FILE = "materials.sp5"       # e.g. "/vast/home/ssolod/testProblem/sp5/materials.sp5"
-
-if axial_extent not in ("full", "drive_end"):
-    raise ValueError(f"axial_extent must be 'full' or 'drive_end', got '{axial_extent}'")
-if transport not in ("sn", "diffusion"):
-    raise ValueError(f"transport must be 'sn' or 'diffusion', got '{transport}'")
-if bubble_mode not in ("torus", "slice"):
-    raise ValueError(f"bubble_mode must be 'torus' or 'slice', got '{bubble_mode}'")
-if v_shell_treatment not in ("smeared", "resolved"):
-    raise ValueError(
-        f"v_shell_treatment must be 'smeared' or 'resolved', got '{v_shell_treatment}'"
-    )
-if min_cells_across_v_shell <= 0:
-    raise ValueError(
-        f"min_cells_across_v_shell must be > 0, got {min_cells_across_v_shell}"
-    )
-if foam_air_opacity_source not in ("scsio2", "air"):
-    raise ValueError(
-        f"foam_air_opacity_source must be 'scsio2' or 'air', got '{foam_air_opacity_source}'"
-    )
-
-INCLUSION_VF_MIN, INCLUSION_VF_MAX = 0.025, 0.077
-if not (INCLUSION_VF_MIN <= inclusion_volume_fraction <= INCLUSION_VF_MAX):
-    raise ValueError(
-        f"inclusion_volume_fraction must be in "
-        f"[{INCLUSION_VF_MIN}, {INCLUSION_VF_MAX}], got {inclusion_volume_fraction}"
-    )
-
-
-# ============================================================================
-# 2. NUMERICS AND MESH SETTINGS
-# ============================================================================
-nx1, nx2, nx3 = 128, 256, 1      # nx2 spans the FULL column; see nx2_sim below
-nx1block, nx2block, nx3block = 16, 16, 1
-
-x0, x1 = 0.0, 0.085
-y0, y1 = -0.085, 0.085           # full column: drive face y0, far end y1
-z0, z1 = 0.0, 2 * np.pi
-
-dx_base = (x1 - x0) / nx1        # base-level (level 0) cell size, cm
-
-# Number of refinement levels (numlev) is set in section 3 once the V-shell thickness
-# is known; see numlev there. Smeared mode uses numlev_smeared:
-#   numlev = 5 puts the finest cell at dx_base / 2^4 = 0.415 um, ~60 cells across a
-#   25 um bubble. At that size the 0.1 um V coating is a volume-fraction smear.
-# Resolved mode raises numlev until the finest cell resolves the V shell
-# (0.1 um coating, 2 cells across -> numlev 9, 0.026 um finest cell).
-numlev_smeared = 5
-
-# Sub-cell upsampling depth for the initial region geometry (see setup_mesh):
-#   smeared  -> 6: the V shell lives entirely in sub-cell sampling
-#   resolved -> 2: the mesh carries the geometry; sampling only cleans up partial cells
-regions_nlev_max_smeared = 6
-regions_nlev_max_resolved = 2
-
-nghost = 4
-
-refinement = "adaptive" if production_bubbles else "static"
-use_multigrid = (transport == "diffusion")   # diffusion solver needs multigrid storage
-
-# Radiation sets the target step: dt_ratio_hyperbolic (1e4) x the light-crossing time
-# of the finest cell, ~1.4e-11 s at numlev = 5 (the hydro CFL limit is ~6e-11). It
-# scales with the finest cell, so resolved mode (numlev = 9) targets ~16x smaller. The
-# driver grows dt by at most 2x per cycle, so starting many decades below the target
-# just burns cycles on no physics -- 1e-30 cost ~60 of them.
-dt_init = 1e-15
-tlim = 6e-9
-dt_output = 2e-10
-# Checkpoint cadence. 25x dt_output, so ~10 restart files over tlim: frequent enough
-# that a wall-clock kill costs little, rare enough that the .rhdf writes (full state,
-# not just the output1 variable subset) stay a small fraction of runtime.
-dt_restart = 5e-9
-ncycle_out = 50
-
-# Shared opacity floors
-opac_temp_min = 1.2e4
-opac_rho_min = 2e-6
-
-# Diffusion-only
-dt_safety_radiation = 1e-1   # temperature_fractional_change_target
-
-# ============================================================================
-# 3. GEOMETRY (cm)
-# ============================================================================
-um = 1.0e-4  # cm per micron
-
-# ---- Bubbles ----
-if production_bubbles:
-    # Real V-coated silica microballoons
-    inner_diameter = 23.0 * um
-    outer_diameter = 25.0 * um
-    coating_thickness = 0.1 * um
-    r_core = 0.5 * inner_diameter
-    r_outer = 0.5 * outer_diameter
-    r_middle = r_outer - coating_thickness
-    bubble_outer_radius = (r_outer, r_outer)
-else:
-    # Glass and vanadium thicknesses comparable
-    r_core = bubble_scale_factor * 0.5 * 1.56e-2
-    r_middle = bubble_scale_factor * 0.5 * 1.96e-2
-    bubble_outer_radius = (bubble_scale_factor * 0.5 * 2.30e-2,
-                           bubble_scale_factor * 0.5 * 2.50e-2)
-    r_outer = max(bubble_outer_radius)
-
-# Thickness of the V shell (outer shell between r_middle and r_outer)
-v_shell_thickness = r_outer - r_middle
-
-
-# ---- Mesh refinement depth, set by how the V shell is treated ----
-def levels_to_resolve(target_dx):
-    """Smallest numlev whose finest cell, dx_base / 2^(numlev-1), is <= target_dx."""
-    return 1 + max(0, math.ceil(math.log2(dx_base / target_dx) - 1e-9))
-
-
-if v_shell_treatment == "resolved":
-    if numlev_resolved_override is not None:
-        numlev = int(numlev_resolved_override)
-    else:
-        target_dx = v_shell_thickness / min_cells_across_v_shell
-        # Never go coarser than the smeared mesh (matters for the thick
-        # production_bubbles = False shells, which are resolved already at numlev 5)
-        numlev = max(numlev_smeared, levels_to_resolve(target_dx))
-    regions_nlev_max = regions_nlev_max_resolved
-else:
-    numlev = numlev_smeared
-    regions_nlev_max = regions_nlev_max_smeared
-
-dx_finest = dx_base / 2 ** (numlev - 1)
-v_cells_across = v_shell_thickness / dx_finest
-finest_level = numlev - 1       # level index of the finest cells (base level = 0)
-
-if v_shell_treatment == "resolved" and v_cells_across < min_cells_across_v_shell:
-    print(f"[mesh] WARNING: v_shell_treatment='resolved' but only "
-          f"{v_cells_across:.2f} cells across the V shell "
-          f"(< min_cells_across_v_shell = {min_cells_across_v_shell}); "
-          f"numlev = {numlev} is too low (override in effect?)")
-
-
-margin = 0.01   # regions extend this far past the domain ends, so there are no gaps
-
-# ---- Foam / liner / casing ----
-# Drive enters at y = y0 (vertical 0). y_split is 1 mm above the drive face.
-#
-#   y0 .. y_split (vertical 0 -> 1 mm):
+# ---- Part geometry (cm). Axial coordinate: drive face at AXIAL_MIN. ----
+#   AXIAL_MIN .. Y_SPLIT (vertical 0 -> 1 mm):
 #       0       -> 0.04625  foam
-#       0.04625 -> 0.06     low-density air  (cavity_*, below)
-#       0.06    -> 0.07     Al sleeve, matid 5, "be" opacity
-#       0.07    -> 0.075    collar + fillet arc at the very bottom, matid 4, "be"
-#   y_split .. y1 (vertical 1 -> 1.7 mm):
+#       0.04625 -> 0.06     low-density cavity
+#       0.06    -> 0.07     Al sleeve (al_liner)
+#       0.07    -> 0.075    collar + fillet arc at the very bottom (al)
+#   Y_SPLIT .. AXIAL_MAX (vertical 1 -> 1.7 mm):
 #       0       -> 0.04625  foam
-#       0.04625 -> 0.07     Al casing, matid 4, "be" opacity
-casing_radius = 0.07
-foam_radius = 0.04625
-y_split = y0 + 0.1
+#       0.04625 -> 0.07     Al casing (al)
+R_MAX = 0.085                        # radial domain edge (2-D: R; 3-D: |x|, |z|)
+AXIAL_MIN, AXIAL_MAX = -0.085, 0.085  # full column
+FOAM_RADIUS = 0.04625
+CASING_RADIUS = 0.07
+LINER_R_IN, LINER_R_OUT = 0.06, CASING_RADIUS
+Y_SPLIT = AXIAL_MIN + 0.1
+# Cavity: an explicit annulus placed LAST so it overrides whatever it overlaps. It runs
+# from past the drive face up to Y_SPLIT.
+CAVITY_R_IN, CAVITY_R_OUT = FOAM_RADIUS, LINER_R_IN
+# Collar + fillet on the casing outer wall
+FILLET_R = 0.005
+FILLET_OFFSET = 0.01
+MARGIN = 0.01                        # regions overshoot the domain ends by this much
 
-# Al sleeve at the drive end (matid 5): liner_r_in <= r <= liner_r_out, y <= y_split.
-# It sits OUTBOARD of the low-density cavity, so the cavity separates it from the foam.
-liner_r_in = 0.06
-liner_r_out = casing_radius
+# ---- Materials ----
+# matid : (label, SESAME id, opacity-table entry, (mat, bnd) refinement levels)
+# Absorption and scattering both come from the opacity table (OPAC file) entry.
+# The foam is a fixed mixture of SiO2 ("foam") and the air trapped in its pores
+# ("foam_air": air EOS, SiO2-foam opacity). Background air and bubble voids use "air".
+# A level of -1 means the finest level of the run.
+MATERIALS = {
+    0: ("air",      5030, "air",    (0, 0)),
+    1: ("foam",     7387, "scsio2", (2, 2)),
+    2: ("v",        2551, "v",      (-1, -1)),
+    3: ("glass",    7387, "sio2",   (-1, -1)),
+    4: ("al",       3720, "be",     (0, 0)),
+    5: ("al_liner", 3720, "be",     (0, 0)),
+    6: ("foam_air", 5030, "scsio2", (2, 2)),
+}
+MATID = {v[0]: k for k, v in MATERIALS.items()}
+OPAC_TEMP_MIN = 1.2e4            # K, floor on the temperature used for opacities
+OPAC_RHO_MIN = 2e-6              # g/cc, floor on the density used for opacities
 
-# ---- Simulated axial extent (mesh only; see axial_extent in section 1) ----
-# Only the mesh is shortened. Everything physical -- part radii, y_split, the foam
-# column volume used for the bubble loading, and the bubble positions -- stays tied
-# to the full y0..y1 column, so the bubble volume fraction is unchanged.
-y_sim_min = y0
-if axial_extent == "drive_end":
-    # Snap drive_end_height to a whole number of meshblocks of square cells, so
-    # dy == dx exactly and the domain clears y_split (the cavity/sleeve top face).
-    nx2_sim = max(nx2block,
-                  int(round(drive_end_height / dx_base / nx2block)) * nx2block)
-    y_sim_max = y_sim_min + nx2_sim * dx_base
-    if y_sim_max <= y_split:
-        raise ValueError(
-            f"drive_end_height = {drive_end_height} cm ends at y = {y_sim_max:.5g}, "
-            f"at or below the cavity/sleeve top face y_split = {y_split:.5g}. "
-            f"Use a larger value so the domain clears the interface."
-        )
-else:
-    nx2_sim = nx2
-    y_sim_max = y1
-dy_sim = (y_sim_max - y_sim_min) / nx2_sim
+DEFAULT_EOS_FILE = "materials.sp5"
+DEFAULT_OPAC_FILE = "/vast/home/ssolod/testProblem/sp5/combined-opac-ngroups1.sp5"
 
-# ---- Low-density ("vacuum") cavity ----
-# An explicit annulus, written as its own region placed LAST, so it wins wherever
-# it overlaps the liner or the casing. Move the cavity anywhere by editing these
-# four numbers only -- no other part of the deck depends on them:
-#   cavity_r_in  <= r <= cavity_r_out ,  cavity_y_min <= y <= cavity_y_max
-# Current values: the annulus between the foam and the Al sleeve, from the drive
-# face up to y_split (vertical 0 -> 1 mm).
-cavity_r_in = foam_radius            # 0.04625, outer surface of the foam
-cavity_r_out = liner_r_in            # 0.06, inner surface of the Al sleeve
-cavity_y_min = y0 - margin           # drive-end face (margin extends past it)
-cavity_y_max = y_split               # 1 mm above the drive face
-if not (0.0 <= cavity_r_in < cavity_r_out):
-    raise ValueError(f"need cavity_r_in < cavity_r_out, got "
-                     f"{cavity_r_in} .. {cavity_r_out}")
-if not (cavity_y_min < cavity_y_max):
-    raise ValueError(f"need cavity_y_min < cavity_y_max, got "
-                     f"{cavity_y_min} .. {cavity_y_max}")
+# ---- Mesh ----
+NX_RADIAL = 128                  # cells over 0 .. R_MAX (3-D: 2x this over -R..R)
+NX_AXIAL = 256                   # axial cells over the FULL column
+NX_BLOCK = 16
+NGHOST = 4
+DX_BASE = R_MAX / NX_RADIAL      # base cell size (square cells), cm
+NUMLEV_SMEARED = 5               # finest cell dx/16 = 0.415 um (~60 across a bubble)
+# 3-D default: finest cell dx/4 = 1.66 um (~15 across a bubble). The 3-D base mesh is
+# already 256^3 = 16.8M cells, and V / glass refine to the finest level around every
+# one of the ~3500 bubbles, so numlev 5 is far beyond typical memory. Raise with
+# --nlevels if the machine allows.
+NUMLEV_3D = 3
+# Sub-cell sampling depth for the initial volume fractions. Must be > 0 or a 0.1 um V
+# coating comes out as a dotted ring of cell-centre blobs. Do NOT set regions nlev_min
+# > 0: it aborts with "empty cell" (pte_closure_general.cpp) because the root TreeCell
+# corners are never filled before refine_to().
+REGIONS_NLEV_MAX = {"smeared": 6, "resolved": 2}
 
-# ---- Bottom collar + fillet on the casing outer wall ----
-# Solid aluminum: up to y0 + fillet_offset the casing radius is casing_radius +
-# fillet_r, then a concave arc of radius fillet_r blends back to casing_radius.
-fillet_r = 0.005
-fillet_offset = 0.01
-fillet_y_start = y0 + fillet_offset
-fillet_rc = casing_radius + fillet_r
-fillet_yc = fillet_y_start + fillet_r
+# ---- Run control ----
+# Radiation sets the step (dt_ratio_hyperbolic x the light-crossing time of the finest
+# cell, ~1.4e-11 s at numlev 5). dt grows at most 2x per cycle, so dt_init far below
+# that only burns cycles.
+DT_INIT = 1e-15
+TLIM = 6e-9
+DT_OUTPUT = 2e-10
+DT_RESTART = 5e-9
+NCYCLE_OUT = 50
 
-
-# ============================================================================
-# 4. INITIAL STATE AND FOAM HOMOGENIZATION
-# ============================================================================
-eV2K = 11604.5
-P0 = 1e7
-T0 = 300.0
-rho_air = 1e-3
-rho_vacuum = 1e-6        # g/cm^3, "vacuum" density used for the liner/casing gap
-rho_foam_target = 0.06   # g/cm^3, desired homogenized foam density
-
-
-def eos_density_at_PT(sesame_id, P, T, filename=EOS_FILE):
-    """Density of a SESAME table at (P, T).
-
-    The method name/signature can vary between singularity-eos versions; if this
-    fails, check help(seos.SpinerEOSDependsRhoT) and adjust.
-    """
-    eos = seos.SpinerEOSDependsRhoT(filename=filename, matid=sesame_id)
-    lambda_ = np.zeros(1)
-    rho, _sie = eos.DensityEnergyFromPressureTemperature(P, T, lambda_)
-    return rho
+# ---- Radiation drive (time history in drive_tev.dat) ----
+DRIVE_FILE = DECK_DIR / "drive_tev.dat"
+DRIVE_TIME_SCALE = 1.0e-8        # table time unit -> s
+DRIVE_TEMP_SCALE = 0.9           # multiplies the table temperatures
+DRIVE_OFF_TIME = 2e-8            # s, linear ramp to T0 after the last row
 
 
-def foam_volume_fractions():
-    """Foam/air volume fractions giving the target bulk density in P/T equilibrium.
+# ========================================================================================
+# 2. ARGUMENTS
+# ========================================================================================
+def build_parser():
+    p = argparse.ArgumentParser(
+        description="Radiation-flow foam column input deck.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    on_off = argparse.BooleanOptionalAction
 
-    Rather than forcing rho = rho_foam_target on pure foam (inconsistent with the
-    EOS), use the actual EOS densities and solve for the mixture fractions.
-    """
-    rho_air_eos = eos_density_at_PT(5030, P0, T0)     # air
-    rho_foam_eos = eos_density_at_PT(7387, P0, T0)    # SiO2 foam
+    g = p.add_argument_group("riot fidelities")
+    g.add_argument("--dim", type=int, required=True, choices=[1, 2, 3],
+                   help="1 = Cartesian centerline, 2 = RZ, 3 = Cartesian "
+                        "(must match the binary)")
+    g.add_argument("--rad", required=True, choices=["diffusion", "sn"],
+                   help="Radiation model")
+    g.add_argument("--sn_nlevel", type=int, default=2,
+                   help="S_n angular level (latlon in RZ: 4*n^2 angles; "
+                        "geodesic in Cartesian 1-D/3-D: 10*n^2+2)")
+    g.add_argument("--nlevels", type=int, default=None,
+                   help="Force the number of mesh levels (default: set by --v_shell)")
+    g.add_argument("--tlim", type=float, default=TLIM, help="End time (s)")
 
-    f_foam = (rho_foam_target - rho_air_eos) / (rho_foam_eos - rho_air_eos)
-    f_air = 1.0 - f_foam
-    if not (0.0 < f_foam < 1.0):
-        raise ValueError(
-            f"Computed foam volume fraction {f_foam:.6f} is outside (0, 1). "
-            f"Check rho_foam_target ({rho_foam_target}) against rho_air={rho_air_eos:.6e}, "
-            f"rho_foam={rho_foam_eos:.6e} at P0={P0}, T0={T0}."
-        )
+    g = p.add_argument_group("initial state")
+    g.add_argument("--p0", type=float, default=P0,
+                   help="Uniform initial pressure, dyne/cm^2, with T = T0 everywhere; "
+                        "sets how vacuum-like the gas is (1 atm = 1.01325e6)")
 
-    m_foam = f_foam * rho_foam_eos
-    m_air = f_air * rho_air_eos
-    X_foam = m_foam / (m_foam + m_air)
-    print(f"[EOS] rho_air(P0,T0)  = {rho_air_eos:.6e} g/cc")
-    print(f"[EOS] rho_foam(P0,T0) = {rho_foam_eos:.6e} g/cc")
-    print(f"[EOS] target bulk foam density = {rho_foam_target} g/cc")
-    print(f"[EOS] -> foam volume fraction = {f_foam:.6f}, air volume fraction = {f_air:.6f}")
-    print(f"[EOS] bulk density check = {m_foam + m_air:.6f} g/cc; "
-          f"mass fraction foam = {X_foam:.6f}, air = {1 - X_foam:.6f}")
-    return f_foam, f_air
+    g = p.add_argument_group("electron / ion physics")
+    g.add_argument("--ionization", action=on_off, default=True,
+                   help="Two-temperature ionization package")
+    g.add_argument("--electron_ion_coupling", action=on_off, default=True)
+    g.add_argument("--electron_conduction", action=on_off, default=False)
+    g.add_argument("--ion_conduction", action=on_off, default=False)
+    g.add_argument("--viscosity", action=on_off, default=False,
+                   help="Ion (plasma) viscosity")
+    g.add_argument("--analytic_electrons", action=on_off, default=False,
+                   help="Ideal-gas electron EOS instead of the tabular one")
 
+    g = p.add_argument_group("microballoons")
+    g.add_argument("--production_bubbles", action=on_off, default=True,
+                   help="Real 25 um V-coated microballoons (else scaled bubbles with "
+                        "comparable shells, and a static mesh)")
+    g.add_argument("--bubble_scale_factor", type=float, default=0.2,
+                   help="Size of the non-production bubbles")
+    g.add_argument("--inclusion_volume_fraction", type=float, default=0.025,
+                   help="3-D bubble loading of the foam column (0.025 - 0.077)")
+    g.add_argument("--v_shell", choices=["smeared", "resolved"], default="smeared",
+                   help="smeared: sub-cell volume fractions; resolved: refine until the "
+                        "V shell is resolved (much smaller dt)")
+    g.add_argument("--min_cells_across_v_shell", type=float, default=2.0)
 
-f_v_foam, f_v_air = foam_volume_fractions()
-
-
-# ============================================================================
-# 5. RADIATION DRIVE TABLE
-# ============================================================================
-tev_bc_scale_times = 1.0e-8
-tev_bc_scale_temps = 0.9
-
-tev_bc_times = np.array([
-    0.00E+00, 1.00E-02, 2.00E-02, 3.00E-02, 4.00E-02, 5.00E-02, 6.00E-02,
-    7.00E-02, 8.00E-02, 9.00E-02, 1.00E-01, 1.10E-01, 1.20E-01, 1.30E-01,
-    1.40E-01, 1.50E-01, 1.60E-01, 1.70E-01, 1.80E-01, 1.90E-01, 2.00E-01,
-    2.10E-01, 2.20E-01, 2.30E-01, 2.40E-01, 2.50E-01, 2.60E-01, 2.70E-01,
-    2.80E-01, 2.90E-01, 3.00E-01, 3.10E-01, 3.20E-01, 3.30E-01, 3.40E-01,
-    3.50E-01, 3.60E-01, 3.70E-01, 3.80E-01, 3.90E-01, 4.00E-01, 4.10E-01,
-    4.20E-01, 4.30E-01, 4.40E-01, 4.50E-01, 4.60E-01, 4.70E-01, 4.80E-01,
-    4.90E-01, 5.00E-01, 5.10E-01, 5.20E-01, 5.30E-01, 5.40E-01, 5.50E-01,
-    5.60E-01, 5.70E-01, 5.80E-01, 5.90E-01, 6.00E-01, 6.10E-01, 6.20E-01,
-    6.30E-01, 6.40E-01, 6.50E-01, 6.60E-01, 6.70E-01, 6.80E-01, 6.90E-01,
-    7.00E-01, 7.10E-01, 7.20E-01, 7.30E-01, 7.40E-01, 7.50E-01, 7.60E-01,
-    0  # placeholder for the shut-off time, set to 2e-8 s below
-])
-tev_bc_temps = np.array([
-    3.230E+01, 4.420E+01, 7.360E+01, 1.060E+02, 1.360E+02, 1.550E+02, 1.640E+02,
-    1.720E+02, 1.770E+02, 1.800E+02, 1.830E+02, 1.860E+02, 1.880E+02, 1.840E+02,
-    1.820E+02, 1.800E+02, 1.780E+02, 1.760E+02, 1.740E+02, 1.730E+02, 1.700E+02,
-    1.690E+02, 1.670E+02, 1.630E+02, 1.550E+02, 1.470E+02, 1.410E+02, 1.350E+02,
-    1.300E+02, 1.290E+02, 1.270E+02, 1.270E+02, 1.270E+02, 1.260E+02, 1.260E+02,
-    1.250E+02, 1.220E+02, 1.210E+02, 1.190E+02, 1.160E+02, 1.140E+02, 1.130E+02,
-    1.090E+02, 1.060E+02, 1.050E+02, 1.050E+02, 1.060E+02, 1.070E+02, 1.050E+02,
-    1.000E+02, 9.750E+01, 9.630E+01, 9.610E+01, 9.380E+01, 9.630E+01, 9.610E+01,
-    9.490E+01, 9.650E+01, 9.630E+01, 9.540E+01, 9.560E+01, 9.680E+01, 9.480E+01,
-    9.460E+01, 9.540E+01, 9.390E+01, 9.270E+01, 9.140E+01, 9.180E+01, 9.050E+01,
-    9.190E+01, 9.120E+01, 8.920E+01, 8.710E+01, 8.580E+01, 8.370E+01, 8.180E+01,
-    0  # placeholder for the shut-off temperature, set to T0 below
-])
-
-drive_times_s = tev_bc_times * tev_bc_scale_times
-drive_temps_K = tev_bc_temps * tev_bc_scale_temps * eV2K
-drive_times_s[-1] = 2e-8   # linear ramp-down to ambient at this time
-drive_temps_K[-1] = T0     # np.interp holds T0 afterwards
+    g = p.add_argument_group("files")
+    g.add_argument("--eos_file", default=DEFAULT_EOS_FILE,
+                   help="SESAME (Spiner) table; written to the .rin as an absolute path")
+    g.add_argument("--opac_file", default=DEFAULT_OPAC_FILE)
+    g.add_argument("--rin", default=str(DECK_DIR / "radflow001.rin"),
+                   help="Input file to write (bubbles go next to it as *_bubbles.npz)")
+    g.add_argument("--problem_id", default="output/radflow")
+    g.add_argument("--plot_drive", action="store_true",
+                   help="Also write output/drive_profile.png")
+    return p
 
 
-def Tdrive(t):
-    return np.interp(t, drive_times_s, drive_temps_K)
-
-
-# ============================================================================
-# 6. BUBBLE PLACEMENT
-# ============================================================================
-# In 2-D RZ the region masks are only ever sampled at (R, 0, Z): riot's region_pgen
-# maps cylindrical coordinates to Cartesian as (x1, 0, x2) -- see to_cartesian() in
-# src/riot_pgen/regions.cpp. A sphere therefore only exists in the calculation if it
-# straddles the plane y = 0 AND sits at R > 0, and what the solver sees is that circle
-# revolved about the axis: a TORUS of volume pi a^2 * (2 pi R_center), where a is the
-# circle's radius in the plane.
-#
-# Two ways to build the bubble set (bubble_mode):
-#
-# "torus": centers are generated with dimension=2 (all in the y = 0 plane), so every
-#   circle has its full radius, and the set is trimmed until the summed ring volume
-#   matches inclusion_volume_fraction of the foam column. The solver sees the
-#   requested 3-D loading exactly (to within one bubble), but each ring stands in for
-#   ~85 spheres, so the realization is statistically coarse.
-#
-# "slice": centers are generated with dimension=3, a genuine 3-D sphere pack at
-#   inclusion_volume_fraction. The y = 0 plane cuts spheres off-center, giving
-#   polydisperse circles of apparent radius a = sqrt(r^2 - h^2), h = center offset from
-#   the plane. The area fraction of the slice is f on average (Delesse), but the
-#   REVOLVED volume fraction is weighted by R_center and scatters with the seed
-#   (0.020 - 0.032 for a nominal 0.025). Nothing is trimmed.
-bubble_seed = 1215
-bubble_surplus = 3.0    # torus mode: oversample by this factor, then trim to the target
-
-
-def foam_column_volume():
-    return np.pi * foam_radius**2 * (y1 - y0)
-
-
-def ring_volumes(centers, outer_radii):
-    """Volume each bubble sweeps when the RZ plane is revolved about the axis."""
-    return np.pi * outer_radii**2 * 2.0 * np.pi * centers[:, 0]
-
-
-def make_torus_bubbles():
-    """Bubbles realizing inclusion_volume_fraction as ring volume in the RZ plane.
-
-    dimension=2 samples centers uniformly in x over [-W, W], so about half land at
-    R < 0 and never appear in any mask. Those are generated anyway (cheap) and
-    dropped here, which leaves the kept centers uniform over [0, W]. Any prefix of
-    a non-overlapping set is still non-overlapping, so trimming is safe.
-    """
-    r_mean = 0.5 * (bubble_outer_radius[0] + bubble_outer_radius[1])
-    # Expected ring volume of one visible bubble, using E[R_center] = (R_foam - r)/2
-    v_ring_mean = (np.pi * r_mean**2 * 2.0 * np.pi
-                   * 0.5 * max(foam_radius - r_mean, 0.0))
-    n_visible = inclusion_volume_fraction * foam_column_volume() / v_ring_mean
-    count_ = max(2, int(round(2.0 * bubble_surplus * n_visible)))
-
-    reg = generate_regions_in_cylinder(
-        count=count_,
-        z_min=y0,
-        z_max=y1,
-        cylinder_radius=foam_radius,
-        core_radius=r_core,
-        middle_radius=r_middle,
-        outer_radius=bubble_outer_radius,
-        dimension=2,          # centers in the y = 0 plane, the only plane RZ samples
-        non_overlapping=True,
-        seed=bubble_seed,
-    )
-
-    visible = np.flatnonzero(reg.centers[:, 0] > 0.0)
-    if visible.size == 0:
-        raise ValueError("no bubbles landed at R > 0; raise bubble_surplus")
-    cum_vf = (np.cumsum(ring_volumes(reg.centers[visible], reg.outer_radii[visible]))
-              / foam_column_volume())
-    if cum_vf[-1] < inclusion_volume_fraction:
-        raise ValueError(
-            f"all {visible.size} visible bubbles together give a ring volume fraction "
-            f"of only {cum_vf[-1]:.4f} < {inclusion_volume_fraction}; "
-            f"raise bubble_surplus (currently {bubble_surplus})"
-        )
-    # Keep k bubbles, where k is whichever of the two straddling counts lands closer
-    # to the requested loading (cum_vf[k - 1] is the fraction realized by k bubbles).
-    k = max(1, int(np.searchsorted(cum_vf, inclusion_volume_fraction)))
-    if k < cum_vf.size and (abs(cum_vf[k] - inclusion_volume_fraction)
-                            < abs(cum_vf[k - 1] - inclusion_volume_fraction)):
-        k += 1
-
-    sel = visible[:k]
-    trimmed = SphericalRegions(
-        centers=reg.centers[sel],
-        core_radii=reg.core_radii[sel],
-        outer_radii=reg.outer_radii[sel],
-        middle_radii=None if reg.middle_radii is None else reg.middle_radii[sel],
-    )
-    return trimmed, count_, cum_vf[k - 1]
-
-
-def make_slice_bubbles():
-    """True 3-D sphere pack at inclusion_volume_fraction; the RZ plane (y = 0) just
-    samples a cross-section of it. No trimming, so the revolved loading scatters."""
-    r_mean = 0.5 * (bubble_outer_radius[0] + bubble_outer_radius[1])
-    v_sphere = 4.0 / 3.0 * np.pi * r_mean**3
-    count_ = max(1, int(round(inclusion_volume_fraction * foam_column_volume()
-                              / v_sphere)))
-
-    reg = generate_regions_in_cylinder(
-        count=count_,
-        z_min=y0,
-        z_max=y1,
-        cylinder_radius=foam_radius,
-        core_radius=r_core,
-        middle_radius=r_middle,
-        outer_radius=bubble_outer_radius,
-        dimension=3,          # full 3-D placement; the mask only samples y = 0
-        non_overlapping=True,
-        seed=bubble_seed,
-    )
-    return reg, count_
-
-
-def slice_statistics(reg):
-    """Cross-section stats of a 3-D pack cut by the y = 0 plane, R > 0 half only.
-
-    Returns (n_circles, area_fraction, revolved_ring_fraction, sphere_fraction).
-    """
-    x, h = reg.centers[:, 0], reg.centers[:, 1]
-    r = reg.outer_radii
-    cut = (np.abs(h) < r) & (x > 0.0)
-    a2 = r[cut]**2 - h[cut]**2                      # apparent radius^2 of each circle
-    area_frac = np.pi * a2.sum() / (foam_radius * (y1 - y0))
-    ring_frac = (np.pi * a2 * 2.0 * np.pi * x[cut]).sum() / foam_column_volume()
-    sphere_frac = (4.0 / 3.0 * np.pi * r**3).sum() / foam_column_volume()
-    return int(cut.sum()), area_frac, ring_frac, sphere_frac
-
-
-def make_rz_bubbles():
-    """Dispatch on bubble_mode. Returns (regions, n_generated, ring_vf_for_report)."""
-    if bubble_mode == "slice":
-        reg, count_ = make_slice_bubbles()
-        _, _, ring_frac, _ = slice_statistics(reg)
-        return reg, count_, ring_frac
-    return make_torus_bubbles()
-
-
-bubble_regions, n_generated, vf_ring = make_rz_bubbles()
-n_bubbles = int(bubble_regions.outer_radii.size)
-
-if bubble_mode == "slice":
-    n_cut, vf_area, _, vf_sphere = slice_statistics(bubble_regions)
-    print(f"[bubbles] mode='slice', production={production_bubbles}: "
-          f"{n_bubbles} spheres in 3-D, {n_cut} cut by the y = 0 plane at R > 0")
-    print(f"[bubbles]   3-D sphere volume fraction = {vf_sphere:.4f} "
-          f"(target {inclusion_volume_fraction:.4f})")
-    print(f"[bubbles]   slice area fraction        = {vf_area:.4f}  "
-          f"(Delesse: ~ target on average)")
-    print(f"[bubbles]   revolved ring fraction     = {vf_ring:.4f}  "
-          f"(what the solver sees; scatters with bubble_seed)")
-else:
-    print(f"[bubbles] mode='torus', production={production_bubbles}: {n_bubbles} bubbles "
-          f"in the RZ plane (generated {n_generated}, trimmed to the target loading)")
-    print(f"[bubbles] ring volume fraction: target = {inclusion_volume_fraction:.4f}, "
-          f"realized = {vf_ring:.4f} (each bubble revolved about the axis, as a "
-          f"fraction of the FULL foam column {y0:.4g} .. {y1:.4g}; unaffected by "
-          f"axial_extent)")
-    # One bubble is a coarse quantum of loading when the bubbles are large: the
-    # non-production shells are ~10x the production radius, so a single torus is
-    # already a few percent of the column and the target cannot be hit closely. Say so
-    # rather than letting the realized number drift from the requested one unremarked.
-    _vf_err = abs(vf_ring - inclusion_volume_fraction) / inclusion_volume_fraction
-    if _vf_err > 0.10:
-        print(f"[bubbles] WARNING: realized loading is {100 * _vf_err:.0f}% off target. "
-              f"{n_bubbles} bubble(s) of this size cannot resolve "
-              f"{inclusion_volume_fraction:.4f} any more finely"
-              + (" (try production_bubbles = True, or a smaller bubble_scale_factor)"
-                 if not production_bubbles else ""))
-
-
-# ============================================================================
-# 7. INPUT-FILE BUILDERS
-# ============================================================================
-OPAC_FILE = "/vast/home/ssolod/testProblem/sp5/combined-opac-ngroups1.sp5"
-
-
-def setup_run_and_output():
-    riot.input("riot", problem="region_pgen", verbose=False)
-    riot.input("parthenon/job", problem_id="output/radflow")
-
-    # Variables common to both transport modes
-    variables = [
-        "c.c.bulk.rho",
-        "c.c.bulk.velocity",
-        "c.c.bulk.pressure",
-        "c.c.bulk.total_material_energy",
-        "c.c.bulk.temperature",
-        "c.c.mat.volume_fraction",
-        "c.m.rho",
-        "c.c.mat.rho",
-    ]
-    if transport == "diffusion":
-        variables += [
-            "c.m.ionization_zbar",
-            "c.c.bulk.electron_number_density",
-            "c.c.bulk.electron_internal_energy",
-            "c.c.bulk.electron_pressure",
-            "c.c.bulk.electron_temperature",
-            "c.c.bulk.ion_shear_viscosity",
-            "rmg.Eg",
-        ]
-    else:
-        variables += ["c.c.rad.moments"]
-
-    riot.input("parthenon/output1", variables=variables, file_type="hdf5", dt=dt_output)
-    riot.input("parthenon/output2", file_type="rst", dt=dt_restart)
-    riot.input("parthenon/time", nlim=-1, tlim=tlim, integrator="rk2",
-               ncycle_out=ncycle_out, dt_init=dt_init)
-
-
-def setup_mesh():
-    mesh_kwargs = dict(
-        nghost=nghost, refinement=refinement, numlevel=numlev,
-        nx1=nx1, x1min=x0, x1max=x1, ix1_bc="reflecting", ox1_bc="outflow",
-        nx2=nx2_sim, x2min=y_sim_min, x2max=y_sim_max,
-        ix2_bc="outflow", ox2_bc="outflow",
-        nx3=nx3, x3min=z0, x3max=z1, ix3_bc="periodic", ox3_bc="periodic",
-    )
-    if use_multigrid:
-        mesh_kwargs["multigrid"] = True   # allocate storage for the multigrid solvers
-    riot.input("parthenon/mesh", **mesh_kwargs)
-    riot.input("parthenon/meshblock", nx1=nx1block, nx2=nx2block, nx3=nx3block)
-
-    # Sub-cell upsampling of initial region geometry, used only to compute cell-level
-    # volume fractions -- no mesh is created, so this costs init time and nothing else.
-    #
-    # SMEARED mode (regions_nlev_max_smeared = 6):
-    # nlev_max MUST be > 0 or the mechanism is entirely off: with nlev_max = 0 riot never
-    # marks a cell dirty (regions.cpp, set_clean_mask) and every cell is assigned a single
-    # region by point-sampling the mask at the CELL CENTER. That makes the 0.1 um V
-    # coating a dotted ring of pure, cell-thick V blobs -- at numlev 5 only ~24% of the
-    # cells along a bubble perimeter have a center inside the shell, so the V mass comes
-    # out about right but the shell has transparent gaps over the other ~76%.
-    #
-    # nlev_max alone is sufficient here, and nlev_min must stay 0 (see below).
-    #
-    # The adaptive corner test only subdivides a leaf whose corners disagree, which might
-    # seem to risk dropping a coating thinner than a leaf. It does not, because the V shell
-    # is sandwiched between glass (inside) and foam (outside): those corners disagree with
-    # each other even when no corner lands in V, so the cell subdivides anyway and V is
-    # picked up a few levels down. nlev_max = 6 gives 0.415/64 = 0.0065 um subcells, ~15
-    # across the coating. A thin feature embedded in a HOMOGENEOUS background would be the
-    # case that needs nlev_min, since then the corners agree and nothing triggers.
-    #
-    # Verified at t = 0 against the nlev_min=0/nlev_max=0 baseline (output_nlev0_baseline):
-    #   V cells with vfrac > 0 : 1823 -> 11543, of which fractional 0 -> 11539
-    #   mean fractional V vfrac: n/a  -> 0.159
-    #   sum of V vfrac         : 1823 -> 1843  (total V volume conserved to 1.1%)
-    # 41 bubbles x ~189 level-4 cells per perimeter is ~7750 shell positions, so 11539
-    # fractional cells means the ring is now continuous (a 1-2 cell wide partial band)
-    # rather than 24%-covered. Costs ~6 s of init; no extra blocks and no change to dt.
-    # (Those numbers are for bubble_mode = "torus"; slice mode has a different circle
-    # count and size distribution.)
-    #
-    # RESOLVED mode (regions_nlev_max_resolved = 2):
-    # The finest cells are already thinner than ~half the V shell, so the shell is
-    # represented by actual cells. A shallow sub-cell sampling is kept only so the cells
-    # straddling the shell edges get accurate partial volume fractions instead of
-    # cell-center staircasing. Deep sampling would be wasted init time.
-    #
-    # Do NOT set nlev_min > 0: it aborts at init with "Aborting due to empty cell!"
-    # (pte_closure_general.cpp:342). riot bug -- TreeCell::integrate normalizes by
-    # set_bounds() over the root cell's own `corner` vector, but fill_leaf_corners() only
-    # fills `corner` on childless nodes. nlev_min > 0 calls refine_to() at construction,
-    # before corners are filled, so the root has children, `corner` stays empty, bounds
-    # come back as +/-1e300, and the cylindrical volume is inf-inf = NaN.
-    riot.input("regions", nlev_min=0, nlev_max=regions_nlev_max)
-
-
-def scat_args(label, opac_material):
-    """Scattering-opacity kwargs; independent of the absorption model."""
-    model = scattering_model.get(label, default_scattering_model)
-    if model == "none":
-        return dict(opac_s="none")
-    if model == "constant":
-        return dict(opac_s="constant",
-                    kappa_s=scattering_kappa.get(label, default_scattering_kappa))
-    if model == "table":
-        return dict(opac_s="table", opac_s_filename=OPAC_FILE, opac_material=opac_material)
-    raise ValueError(f"Unknown scattering model '{model}' for '{label}'. "
-                     f"Use 'none', 'constant' or 'table'.")
-
-
-def opac_args(label, opac_material, kappa0, Rhopower=0.0, Tpower=0.0):
-    """Absorption + scattering opacity kwargs for one material block."""
-    model = opacity_model.get(label, default_opacity_model)
-    if model == "table":
-        args = dict(opac_material=opac_material, opac_a="table",
-                    opac_filename=OPAC_FILE, opac_a_filename=OPAC_FILE)
-    elif model == "powerlaw":
-        args = dict(opac_a="powerlaw", kappa0_a=kappa0,
-                    kappa_Rhopower_a=Rhopower, kappa_Tpower_a=Tpower)
-    else:
-        raise ValueError(f"Unknown opacity model '{model}' for '{label}'. "
-                         f"Use 'table' or 'powerlaw'.")
-    args.update(scat_args(label, opac_material))
+def resolve_args(args):
+    """Fill dimension-dependent defaults and reject inconsistent combinations."""
+    if not args.ionization:
+        needs = [f"--{n}" for n in ("electron_conduction", "ion_conduction", "viscosity",
+                                    "analytic_electrons") if getattr(args, n)]
+        if needs:
+            raise SystemExit(f"{', '.join(needs)} require(s) --ionization")
+    if not 0.025 <= args.inclusion_volume_fraction <= 0.077:
+        raise SystemExit("--inclusion_volume_fraction must be in [0.025, 0.077]")
+    if args.min_cells_across_v_shell <= 0:
+        raise SystemExit("--min_cells_across_v_shell must be > 0")
+    args.eos_file = str(Path(args.eos_file).expanduser().resolve())
+    args.opac_file = str(Path(args.opac_file).expanduser().resolve())
     return args
 
 
-def material_levels(label, default_levels):
-    """(max_mat_level, max_bnd_level) for a material.
+# ========================================================================================
+# 3. DERIVED GEOMETRY AND MESH
+# ========================================================================================
+def build_geometry(args):
+    """Mesh extents, refinement depth and the bubble spec, as one dict."""
+    geo = {}
+    spec = bubbles.bubble_spec(
+        args.production_bubbles, args.bubble_scale_factor,
+        foam_radius=FOAM_RADIUS, z_min=AXIAL_MIN, z_max=AXIAL_MAX,
+        volume_fraction=args.inclusion_volume_fraction)
+    geo["spec"] = spec
 
-    Smeared mode uses the defaults from the materials table. Resolved mode forces the
-    V shell material to the finest level, so every cell containing V (and its boundary
-    neighbors) sits on the finest mesh that actually resolves the shell.
+    # ---- refinement depth, set by how the V shell is represented ----
+    def levels_to_resolve(target_dx):
+        return 1 + max(0, int(np.ceil(np.log2(DX_BASE / target_dx) - 1e-9)))
 
-    ASSUMPTION: these levels are absolute refinement levels (0 = base mesh,
-    numlev - 1 = finest). If riot defines them differently, adjust here.
-    """
-    if v_shell_treatment == "resolved" and label == "v":
-        return (finest_level, finest_level)
-    return default_levels
-
-
-def setup_materials():
-    """Define materials 0-6 and their EOS blocks."""
-    air_kappa = 4e6
-    foam_kappa = 2e3
-    solid_kappa = 1e3   # V, glass, Al, Al liner
-
-    # foam_air takes the opacity of either the foam or the air
-    if foam_air_opacity_source == "air":
-        foam_air_opac_material, foam_air_kappa = "air", air_kappa
+    v_shell = args.v_shell
+    if args.nlevels is not None:
+        numlev = args.nlevels
+    elif v_shell == "resolved":
+        numlev = max(NUMLEV_SMEARED, levels_to_resolve(
+            spec.v_shell_thickness / args.min_cells_across_v_shell))
     else:
-        foam_air_opac_material, foam_air_kappa = "scsio2", foam_kappa
+        numlev = NUMLEV_3D if args.dim == 3 else NUMLEV_SMEARED
+    geo.update(v_shell=v_shell, numlev=numlev, finest_level=numlev - 1,
+               dx_finest=DX_BASE / 2 ** (numlev - 1),
+               regions_nlev_max=REGIONS_NLEV_MAX[v_shell],
+               refinement="adaptive" if args.production_bubbles else "static")
+    geo["v_cells_across"] = spec.v_shell_thickness / geo["dx_finest"]
+    if v_shell == "resolved" and geo["v_cells_across"] < args.min_cells_across_v_shell:
+        print(f"[mesh] WARNING: only {geo['v_cells_across']:.2f} cells across the V "
+              f"shell; --nlevels {numlev} is too low to resolve it")
 
-    # (matid, label, eos block, SESAME id, opacity-table entry, power-law kappa0, (mat, bnd) levels)
-    # foam_air is the air trapped INSIDE the foam: air EOS, selectable opacity.
-    # Background air and bubble voids use the regular "air" material.
-    materials = [
-        (0, "air",      "air_eos",      5030, "air",                 air_kappa,      (0, 0)),
-        (1, "foam",     "foam_eos",     7387, "scsio2",              foam_kappa,     (2, 2)),
-        (2, "v",        "v_eos",        2551, "v",                   solid_kappa,    (-1, -1)),
-        (3, "glass",    "glass_eos",    7387, "sio2",                solid_kappa,    (-1, -1)),
-        (4, "al",       "al_eos",       3720, "be",                  solid_kappa,    (0, 0)),
-        (5, "al_liner", "al_liner_eos", 3720, "be",                  solid_kappa,    (0, 0)),
-        (6, "foam_air", "foam_air_eos", 5030, foam_air_opac_material, foam_air_kappa, (2, 2)),
-    ]
+    # ---- mesh blocks ----
+    axial = dict(nx=NX_AXIAL, xmin=AXIAL_MIN, xmax=AXIAL_MAX, ibc="outflow", obc="outflow")
+    if args.dim == 3:
+        # Column along y, centered on x = z = 0; same base cell size as 2-D
+        x1 = dict(nx=2 * NX_RADIAL, xmin=-R_MAX, xmax=R_MAX, ibc="outflow", obc="outflow")
+        x2 = axial
+        x3 = dict(x1)
+    elif args.dim == 2:
+        x1 = dict(nx=NX_RADIAL, xmin=0.0, xmax=R_MAX, ibc="reflecting", obc="outflow")
+        x2 = axial
+        x3 = dict(nx=1, xmin=0.0, xmax=2 * np.pi, ibc="periodic", obc="periodic")
+    else:
+        x1 = axial
+        x2 = dict(nx=1, xmin=-0.5, xmax=0.5, ibc="periodic", obc="periodic")
+        x3 = dict(nx=1, xmin=-0.5, xmax=0.5, ibc="periodic", obc="periodic")
+    geo["mesh"] = {}
+    for n, d in ((1, x1), (2, x2), (3, x3)):
+        geo["mesh"].update({f"nx{n}": d["nx"], f"x{n}min": d["xmin"],
+                            f"x{n}max": d["xmax"], f"ix{n}_bc": d["ibc"],
+                            f"ox{n}_bc": d["obc"]})
+    geo["meshblock"] = {f"nx{n}": NX_BLOCK if n <= args.dim else 1 for n in (1, 2, 3)}
 
-    for matid, label, eos_name, sesame_id, opac_material, kappa0, default_levels in materials:
-        mat_lvl, bnd_lvl = material_levels(label, default_levels)
+    # Face the drive enters through, in riot's naming and as an index into the
+    # [ix1, ox1, ix2, ox2, ix3, ox3] list the diffusion package uses.
+    geo["drive_face"] = "inner_x1" if args.dim == 1 else "inner_x2"
+    geo["drive_face_index"] = 0 if args.dim == 1 else 2
+    geo["base_cells"] = int(np.prod([geo["mesh"][f"nx{n}"] for n in (1, 2, 3)]))
+    return geo
+
+
+def foam_volume_fractions(eos_file, p0):
+    """Foam / trapped-air volume fractions giving RHO_FOAM_TARGET in p0/T0 equilibrium,
+    from the EOS densities rather than forcing the target density onto pure foam."""
+    import singularity_eos as seos
+
+    def rho_at(sesame_id):
+        eos = seos.SpinerEOSDependsRhoT(filename=eos_file, matid=sesame_id)
+        rho, _ = eos.DensityEnergyFromPressureTemperature(p0, T0, np.zeros(1))
+        return rho
+
+    rho_air, rho_foam = rho_at(MATERIALS[MATID["air"]][1]), rho_at(MATERIALS[MATID["foam"]][1])
+    f_foam = (RHO_FOAM_TARGET - rho_air) / (rho_foam - rho_air)
+    if not 0.0 < f_foam < 1.0:
+        raise SystemExit(f"foam volume fraction {f_foam:.6f} is outside (0, 1): check "
+                         f"RHO_FOAM_TARGET against rho_air={rho_air:.4e}, "
+                         f"rho_foam={rho_foam:.4e}")
+    print(f"[EOS] rho_air = {rho_air:.4e}, rho_foam = {rho_foam:.4e} g/cc at p0 = {p0:.4g}, T0 "
+          f"-> foam / air volume fractions {f_foam:.6f} / {1 - f_foam:.6f}")
+    m_foam, m_air = f_foam * rho_foam, (1.0 - f_foam) * rho_air
+    print(f"[EOS] bulk density check = {m_foam + m_air:.6f} g/cc "
+          f"(target {RHO_FOAM_TARGET}); air mass fraction = {m_air / (m_foam + m_air):.3e}")
+    return f_foam, 1.0 - f_foam
+
+
+# ========================================================================================
+# 4. DECK CONSTRUCTION
+# ========================================================================================
+def uses_multigrid(args):
+    """Diffusion and the conduction solves need the multigrid mesh storage."""
+    return args.rad == "diffusion" or (
+        args.ionization and (args.electron_conduction or args.ion_conduction))
+
+
+def output_variables(args):
+    variables = ["c.c.bulk.rho", "c.c.bulk.velocity", "c.c.bulk.pressure",
+                 "c.c.bulk.total_material_energy", "c.c.bulk.temperature",
+                 "c.c.mat.volume_fraction", "c.m.rho", "c.c.mat.rho"]
+    if args.rad == "diffusion":
+        variables.append("rmg.Eg")
+    elif args.rad == "sn":
+        variables.append("c.c.rad.moments")
+    if args.ionization:
+        variables += ["c.m.ionization_zbar", "c.c.bulk.electron_number_density",
+                      "c.c.bulk.electron_internal_energy", "c.c.bulk.electron_pressure",
+                      "c.c.bulk.electron_temperature", "c.c.bulk.ion_shear_viscosity"]
+    return variables
+
+
+def setup_materials(riot, args, levels=None):
+    """material0..6 and their EOS blocks. levels: optional {label: (mat, bnd)} override
+    of the refinement levels in MATERIALS (only max_bnd_level drives refinement; see
+    Hydro::CheckRefinement)."""
+    levels = levels or {}
+    for matid, (label, sesame_id, opac_entry, lev) in MATERIALS.items():
+        lev = levels.get(label, lev)
+        eos_name = f"{label}_eos"
         kwargs = dict(label=label, eos=eos_name,
-                      max_mat_level=mat_lvl, max_bnd_level=bnd_lvl)
-        if transport == "diffusion":
-            kwargs["electron_eos"] = "ele_eos" if analytic_electrons else eos_name
-        kwargs.update(opac_args(label, opac_material, kappa0))
+                      max_mat_level=lev[0], max_bnd_level=lev[1],
+                      opac_material=opac_entry, opac_a="table", opac_s="table",
+                      opac_filename=args.opac_file, opac_a_filename=args.opac_file,
+                      opac_s_filename=args.opac_file)
+        eos_kwargs = dict(eos_type="SpinerEOSDependsRhoT", filename=args.eos_file,
+                          sesame_id=sesame_id)
+        if args.ionization:
+            kwargs["electron_eos"] = "ele_eos" if args.analytic_electrons else eos_name
+            eos_kwargs["zsplit"] = True    # only read when ionization is on
         riot.input(f"material{matid}", **kwargs)
-        eos_kwargs = dict(eos_type="SpinerEOSDependsRhoT",
-                          filename=EOS_FILE, sesame_id=sesame_id)
-        if transport == "diffusion":
-            # zsplit is only read when physics/ionization is on (see InitializeEOS in
-            # src/microphysics/eos_riot.cpp), which is the diffusion branch. Setting it
-            # under sn is a silent no-op that parthenon reports as an unused parameter.
-            eos_kwargs["zsplit"] = True
         riot.input(eos_name, **eos_kwargs)
-
-        sm = scattering_model.get(label, default_scattering_model)
-        sk = (f" (kappa_s = {scattering_kappa.get(label, default_scattering_kappa)} cm^2/g)"
-              if sm == "constant" else "")
-        print(f"[opacity] {label:9s} -> absorption: "
-              f"{opacity_model.get(label, default_opacity_model):9s} scattering: {sm}{sk}"
-              f"  levels (mat, bnd) = ({mat_lvl}, {bnd_lvl})")
-    print(f"[opacity] foam_air opacity source = '{foam_air_opacity_source}' "
-          f"(table entry: {foam_air_opac_material})")
-
-    if transport == "diffusion":
+    if args.ionization and args.analytic_electrons:
         riot.input("ele_eos", eos_type="IdealGas", Gamma=5. / 3., Cv=6.2e7,
                    mean_atomic_mass=20, mean_atomic_number=10)
 
 
-def setup_regions():
-    """Initial-condition regions. Later regions override earlier ones."""
+def setup_physics(riot, args, dim, drive_face, drive_face_index, drive_radius):
+    """Physics blocks. args.rad may be "diffusion", "sn" or "none" (hydro only)."""
+    riot.input("physics", hydro=True, ionization=args.ionization,
+               multigroup_diffusion=(args.rad == "diffusion"),
+               radiation_transport=(args.rad == "sn"), sparse_physics=False)
+    riot.input("hydro", recon="plm", cfl=0.8, riemann="hllc", amr_interface=True)
+    if args.ionization:
+        setup_ionization(riot, args)
+    if args.rad == "none":
+        return
+    if args.rad == "diffusion":
+        setup_diffusion(riot, drive_face_index)
+    else:
+        setup_sn(riot, args, drive_face_index)
+    # Drive BC (shared by both radiation packages); driven inside drive_radius
+    riot.input("rad_bc/params", drive_face=drive_face, dim=dim,
+               foam_radius=drive_radius, T0=T0, drive_file=str(DRIVE_FILE),
+               time_scale=DRIVE_TIME_SCALE, temp_scale=DRIVE_TEMP_SCALE,
+               off_time=DRIVE_OFF_TIME)
+
+
+def make_input(args):
+    import riot
+
+    geo = build_geometry(args)
+    rin = Path(args.rin).resolve()
+    bubble_file = rin.with_name(rin.stem + "_bubbles.npz")
+    print(f"[config] {args.dim}-D, rad={args.rad}, ionization={args.ionization} "
+          f"(e-cond={args.electron_conduction}, i-cond={args.ion_conduction}, "
+          f"visc={args.viscosity}), refinement={geo['refinement']}, "
+          f"multigrid={uses_multigrid(args)}")
+
+    # --- run control and output --------------------------------------------------------
+    riot.input("riot", problem="region_pgen", verbose=False)
+    riot.input("parthenon/job", problem_id=args.problem_id)
+    riot.input("parthenon/output1", variables=output_variables(args), file_type="hdf5",
+               dt=DT_OUTPUT)
+    riot.input("parthenon/output2", file_type="rst", dt=DT_RESTART)
+    riot.input("parthenon/time", nlim=-1, tlim=args.tlim, integrator="rk2",
+               ncycle_out=NCYCLE_OUT, dt_init=DT_INIT)
+
+    # --- mesh --------------------------------------------------------------------------
+    riot.input("parthenon/mesh", nghost=NGHOST, refinement=geo["refinement"],
+               numlevel=geo["numlev"], **geo["mesh"],
+               **({"multigrid": True} if uses_multigrid(args) else {}))
+    riot.input("parthenon/meshblock", **geo["meshblock"])
+    riot.input("regions", nlev_min=0, nlev_max=geo["regions_nlev_max"])
+
+    # --- materials, regions (later regions override earlier ones), physics -------------
+    setup_materials(riot, args)
+    setup_regions(riot, args, geo, bubble_file)
+    setup_physics(riot, args, args.dim, geo["drive_face"], geo["drive_face_index"],
+                  FOAM_RADIUS)
+
+    print_summary(args, geo)
+    riot.input.generate_input(str(rin))
+    print(f"[deck] wrote {rin}")
+
+
+def setup_regions(riot, args, geo, bubble_file):
     ids = count()
+    p0 = args.p0
+    pt = dict(c_m_pressure=p0, c_m_temperature=T0)   # every region's initial state
+    axial_axis = {1: 0, 2: 2, 3: 1}[args.dim]   # which Cartesian component is axial
+
+    def region(name, matid, mask_type, **kw):
+        riot.input(f"region{next(ids)}", name=name, mask_type=mask_type, matid=matid, **kw)
 
     def cyl(name, matid, radius, a0, a1, **state):
-        """Solid cylinder; defaults to P/T initialization unless state is given."""
-        if not state:
-            state = dict(c_m_pressure=P0, c_m_temperature=T0)
-        riot.input(f"region{next(ids)}", name=name, mask_type="inside_cylinder", matid=matid,
-                   x0=0.0, y0=0.0, z0=a0, x1=0.0, y1=0.0, z1=a1,
-                   radius=radius, **state)
+        ends = {}
+        for c, axis in zip("xyz", range(3)):
+            ends[f"{c}0"] = a0 if axis == axial_axis else 0.0
+            ends[f"{c}1"] = a1 if axis == axial_axis else 0.0
+        region(name, matid, "inside_cylinder", radius=radius, **ends, **(state or pt))
 
-    def cyl_mixture(name, matids, vfracs, radius, a0, a1):
-        """Multi-material cylinder in P/T equilibrium (volume fractions from the EOS)."""
-        m1, m2 = matids
-        riot.input(
-            f"region{next(ids)}", name=name, mask_type="inside_cylinder",
-            x0=0.0, y0=0.0, z0=a0, x1=0.0, y1=0.0, z1=a1,
-            radius=radius, matid=matids,
-            **{
-                f"c_c_mat_volume_fraction_{m1}": vfracs[0],
-                f"c_c_mat_volume_fraction_{m2}": vfracs[1],
-                f"c_m_pressure_{m1}": P0,
-                f"c_m_pressure_{m2}": P0,
-                f"c_m_temperature_{m1}": T0,
-                f"c_m_temperature_{m2}": T0,
-            },
-        )
+    def python_region(name, matid, params, **state):
+        region(name, matid, "python", **(state or pt))
+        riot.input(f"{name}/params", dim=args.dim, **params)
 
-    def python_region(name, matid, **state):
-        riot.input(f"region{next(ids)}", name=name, mask_type="python", matid=matid, **state)
+    walls = args.dim >= 2   # casing, sleeve, fillet and cavity never touch the 1-D axis
 
-    # Background air
-    riot.input(f"region{next(ids)}", name="air", mask_type="background", matid=0,
-               c_m_pressure=P0, c_m_rho=rho_air)
+    region("air", MATID["air"], "background", **pt)
 
-    # Al casing (+ fillet/collar)
-    if include_casing:
-        cyl("al_cylinder", 4, casing_radius, y0 - margin, y1 + margin)
-        if include_fillet:
-            # Collar/fillet on the casing outer wall: aluminum (matid 4, "be" opacity
-            # table), same material as the casing itself.
-            python_region("al_fillet", 4, c_m_pressure=P0, c_m_temperature=T0)
+    if walls:
+        cyl("al_cylinder", MATID["al"], CASING_RADIUS,
+            AXIAL_MIN - MARGIN, AXIAL_MAX + MARGIN)
+        python_region("al_fillet", MATID["al"], dict(
+            casing_radius=CASING_RADIUS, fillet_r=FILLET_R,
+            fillet_y_start=AXIAL_MIN + FILLET_OFFSET, y_min=AXIAL_MIN))
+        # Al sleeve at the drive end; foam and cavity carve out its interior
+        cyl("al_liner_cylinder", MATID["al_liner"], LINER_R_OUT,
+            AXIAL_MIN - MARGIN, Y_SPLIT)
 
-    if include_foam:
-        # Al sleeve at the drive end: solid cylinder to liner_r_out up to y_split.
-        # The foam and the cavity carve out its interior, leaving the annulus
-        # liner_r_in <= r <= liner_r_out.
-        cyl("al_liner_cylinder", 5, liner_r_out, y0 - margin, y_split)
+    # Foam: SiO2 + trapped air in p0/T0 equilibrium at RHO_FOAM_TARGET bulk density
+    f_foam, f_air = foam_volume_fractions(args.eos_file, p0)
+    state = {}
+    for m, f in ((MATID["foam"], f_foam), (MATID["foam_air"], f_air)):
+        state.update({f"c_c_mat_volume_fraction_{m}": f,
+                      f"c_m_pressure_{m}": p0, f"c_m_temperature_{m}": T0})
+    cyl("foam_cylinder", [MATID["foam"], MATID["foam_air"]], FOAM_RADIUS,
+        AXIAL_MIN - MARGIN, AXIAL_MAX + MARGIN, **state)
 
-        # Foam (matid 1) + foam_air (matid 6) mixture over the full height
-        cyl_mixture("foam_cylinder", [1, 6], [f_v_foam, f_v_air],
-                    foam_radius, y0 - margin, y1 + margin)
+    # Bubbles: the fixed 3-D pack (bubbles.py); 1-D / 2-D sample their cut of it
+    reg = bubbles.make_pack(geo["spec"])
+    bubbles.save(bubble_file, reg)
+    for line in bubbles.report(reg, geo["spec"], args.dim):
+        print(f"[bubbles] {line}")
+    params = dict(bubble_file=str(bubble_file))
+    python_region("v_shells", MATID["v"], params)
+    python_region("glass_shells", MATID["glass"], params)
+    python_region("voids", MATID["air"], params)
 
-        # Bubbles: V outer shell, glass inner shell, air void (matid 0)
-        if include_bubbles:
-            python_region("v_shells", 2, c_m_pressure=P0, c_m_temperature=T0)
-            python_region("glass_shells", 3, c_m_pressure=P0, c_m_temperature=T0)
-            python_region("voids", 0, c_m_pressure=P0, c_m_rho=rho_air)
-
-    # Low-density cavity, LAST so it overrides whatever it overlaps (liner, casing,
-    # foam). Air material (matid 0) at negligible density, initialized cold + tenuous
-    # (rho/T) -- setting P0 here instead would make it a hot spot.
-    # NOTE: opac_rho_min floors the density used for the absorption coefficient, so
-    # this absorbs like air at opac_rho_min rather than being truly transparent. For a
-    # transparent void, give it its own material with opac_a="none", opac_s="none".
-    if include_cavity:
-        python_region("vacuum_cavity", 0, c_m_rho=rho_vacuum, c_m_temperature=T0)
+    # Cavity LAST so it overrides what it overlaps; air at (p0, T0) like the foam pores
+    # and bubble voids.
+    # NOTE: OPAC_RHO_MIN floors the absorption density, so it absorbs like air at that
+    # density rather than being transparent (give it its own opac "none" material
+    # for a true void).
+    if walls:
+        python_region("vacuum_cavity", MATID["air"], dict(
+            r_in=CAVITY_R_IN, r_out=CAVITY_R_OUT, y_min=AXIAL_MIN - MARGIN, y_max=Y_SPLIT))
 
 
-def setup_physics_diffusion():
-    riot.input("physics", hydro=True, ionization=True,
-               sparse_physics=False, multigroup_diffusion=True)
-    riot.input("hydro", recon="plm", cfl=0.8, riemann="hllc", amr_interface=True)
-
+def setup_ionization(riot, args):
     riot.input("ionization",
                root_tol=1e-3,
                fully_ionized=False,
-               electron_ion_coupling=True,
-               electron_thermal_conduction=False,
-               ion_thermal_conduction=False,
-               plasma_viscosity=False)
+               electron_ion_coupling=args.electron_ion_coupling,
+               electron_thermal_conduction=args.electron_conduction,
+               ion_thermal_conduction=args.ion_conduction,
+               plasma_viscosity=args.viscosity)
+    # BiCGSTAB (multigrid preconditioned) used by the conduction steps
     riot.input("ionization/linear_solver_params",
                residual_tolerance=1.0e-8,
                max_coarsenings=10000,
@@ -914,6 +530,10 @@ def setup_physics_diffusion():
                smoother="SRJ2",
                print_per_step=False)
 
+
+def setup_diffusion(riot, drive_face_index):
+    bc = ["zero_flux"] * 6
+    bc[drive_face_index] = "python"   # radiation enters only into the foam
     riot.input("diffusion",
                update_temperature=True,
                nr_tolerance=1.0e-4,
@@ -921,22 +541,15 @@ def setup_physics_diffusion():
                local_nriter=0,
                print_per_nr_step=True,
                print_per_step=True,
-               opacity_temp_min=opac_temp_min,
-               opacity_rho_min=opac_rho_min,
+               opacity_temp_min=OPAC_TEMP_MIN,
+               opacity_rho_min=OPAC_RHO_MIN,
                a_radiation=7.5657e-15,
                c_light=2.998e10,
-               boundary_condition=[
-                   "zero_flux",  # inner_x1 (r=0)
-                   "zero_flux",  # outer_x1
-                   "python",     # inner_x2 (drive face): radiation enters only into foam
-                   "zero_flux",  # outer_x2
-                   "zero_flux",  # inner_x3 (periodic, unused)
-                   "zero_flux",  # outer_x3 (periodic, unused)
-               ],
-               boundary_T=[T0] * 6,   # unused due to python boundary conditions
-               timestep_temperature_scale=opac_temp_min,
-               temperature_fractional_change_target=dt_safety_radiation,
-               timestep_min_temperature=opac_temp_min,
+               boundary_condition=bc,
+               boundary_T=[T0] * 6,            # unused on the python face
+               timestep_temperature_scale=OPAC_TEMP_MIN,
+               temperature_fractional_change_target=1e-1,
+               timestep_min_temperature=OPAC_TEMP_MIN,
                cfl=5e5)
     riot.input("diffusion/python_bc", name="rad_bc")
     riot.input("diffusion/linear_solver_params",
@@ -953,17 +566,14 @@ def setup_physics_diffusion():
                print_per_step=False)
 
 
-def setup_physics_sn():
-    riot.input("physics", hydro=True, radiation_transport=True, sparse_physics=False)
-    riot.input("hydro", recon="plm", cfl=0.8, riemann="hllc", amr_interface=True)
-
+def setup_sn(riot, args, drive_face_index):
     riot.input("radiation_transport",
                do_jacobi=True,          # implicit; robust at large optical depth
-               coupling=True,
-               affect_fluid=True,       # radiation heats the matter
-               nlevel=2,                # for cylindrical geometry N_ang - 4 * nlevel^2
-               opac_temp_min=opac_temp_min,
-               opac_rho_min=opac_rho_min,
+               coupling=True,           # couples to T_e when --ionization is on
+               affect_fluid=True,
+               nlevel=args.sn_nlevel,
+               opac_temp_min=OPAC_TEMP_MIN,
+               opac_rho_min=OPAC_RHO_MIN,
                troot_tol=1e-4,
                troot_max_iter=50)
     riot.input("radiation_transport/jacobi",
@@ -973,156 +583,172 @@ def setup_physics_sn():
                verbose=2,
                nreduce_limit=8, reduce_factor=2, ndiverge_limit=20)
     riot.input("radiation_transport/init", initialization="thermal")   # E_r = a T0^4
-    # Face BC selection lives in <radiation_transport/bc>; drive details in
-    # <radiation_transport/drive>.
-    riot.input("radiation_transport/bc", ix2_bc="drive")
-    riot.input("radiation_transport/drive",
-               drive_source="python",
+    # The reflecting axis face (2-D ix1) reflects radiation by default.
+    riot.input("radiation_transport/bc",
+               **{f"ix{drive_face_index // 2 + 1}_bc": "drive"})
+    riot.input("radiation_transport/drive", drive_source="python",
                force_upwind_flux_bc=True)
     riot.input("radiation_transport/python_bc", name="rad_bc")
 
 
-def print_geometry():
-    """As-built part layout, so placement is visible without running the sim."""
-    print(f"[domain] axial_extent = '{axial_extent}': simulating y = {y_sim_min:.5g} "
-          f"to {y_sim_max:.5g} cm "
-          f"(vertical 0 -> {10 * (y_sim_max - y_sim_min):.4g} mm of the "
-          f"{10 * (y1 - y0):.4g} mm column)")
-    print(f"[domain] base mesh {nx1} x {nx2_sim} x {nx3}, dx = {1e4 * dx_base:.3f} um, "
-          f"dy = {1e4 * dy_sim:.3f} um (aspect {dy_sim / dx_base:.3f})")
-    print(f"[mesh] v_shell_treatment = '{v_shell_treatment}': numlev = {numlev}, "
-          f"finest cell = {1e4 * dx_finest:.4f} um, "
-          f"V shell = {1e4 * v_shell_thickness:.4f} um thick "
-          f"({v_cells_across:.2f} finest cells across), "
-          f"regions nlev_max = {regions_nlev_max}")
-    print(f"[geometry] foam    0 -> {foam_radius} (full height)")
-    print(f"[geometry] sleeve  {liner_r_in} -> {liner_r_out} (y <= {y_split:.5g}, matid 5)")
-    print(f"[geometry] casing  0 -> {casing_radius} (full height, carved by the above)")
-    print(f"[geometry] collar  {casing_radius} -> {fillet_rc:.5g} "
-          f"(y0 up to {fillet_y_start:.5g}, then the fillet arc)")
-    if include_cavity:
-        print(f"[geometry] CAVITY  {cavity_r_in} -> {cavity_r_out} "
-              f"(y = {cavity_y_min:.5g} .. {cavity_y_max:.5g}) "
-              f"-- overrides any part it overlaps")
-    else:
-        print("[geometry] CAVITY  disabled (include_cavity = False)")
+def print_summary(args, geo):
+    print(f"[domain] axial {AXIAL_MIN:.5g} .. {AXIAL_MAX:.5g} cm "
+          f"({10 * (AXIAL_MAX - AXIAL_MIN):.4g} mm), base dx = {1e4 * DX_BASE:.3f} um, "
+          f"mesh {' x '.join(str(geo['mesh'][f'nx{n}']) for n in (1, 2, 3))}")
+    print(f"[mesh] v_shell='{geo['v_shell']}': numlev {geo['numlev']}, finest cell "
+          f"{1e4 * geo['dx_finest']:.4f} um, V shell "
+          f"{1e4 * geo['spec'].v_shell_thickness:.4f} um "
+          f"({geo['v_cells_across']:.2f} cells), regions nlev_max "
+          f"{geo['regions_nlev_max']}")
+    if args.dim == 3:
+        print(f"[mesh] 3-D base mesh = {geo['base_cells']:,} cells before refinement; "
+              f"each bubble surface refines to level {geo['finest_level']}")
+    if args.dim >= 2:
+        print(f"[geometry] foam 0-{FOAM_RADIUS} | cavity {CAVITY_R_IN}-{CAVITY_R_OUT} "
+              f"(y <= {Y_SPLIT:.4g}) | sleeve "
+              f"{LINER_R_IN}-{LINER_R_OUT} (y <= {Y_SPLIT:.4g}) | casing to "
+              f"{CASING_RADIUS} | collar to {CASING_RADIUS + FILLET_R:.4g}")
 
 
-def make_input():
-    print(f"[config] transport={transport}, production_bubbles={production_bubbles}, "
-          f"bubble_mode={bubble_mode}, v_shell_treatment={v_shell_treatment}, "
-          f"refinement={refinement}, multigrid={use_multigrid}")
-    print_geometry()
-    setup_run_and_output()
-    setup_mesh()
-    setup_materials()
-    setup_regions()
-    if transport == "diffusion":
-        setup_physics_diffusion()
-    else:
-        setup_physics_sn()
+# ========================================================================================
+# 5. PYTHON REGION MASKS AND DRIVE BC (looked up by name from the input file)
+#
+# riot instantiates each class, sets self.x/y/z = 0/1/2, and copies every key of the
+# matching <name>/params block onto it as an attribute (self.dim, radii, ...).
+# ========================================================================================
+def _axial_and_radius(obj, pos):
+    """Axial coordinate and distance from the column axis for riot sample positions."""
+    if obj.dim == 1:
+        return pos[:, 0], np.zeros(pos.shape[0])
+    if obj.dim == 3:
+        return pos[:, 1], np.hypot(pos[:, 0], pos[:, 2])
+    return pos[:, 2], np.hypot(pos[:, 0], pos[:, 1])
 
 
-# ============================================================================
-# 8. PYTHON REGION AND BOUNDARY CLASSES (looked up by name from the input file)
-# ============================================================================
 class al_fillet:
+    """Collar (to the bottom face + offset) and concave fillet on the casing wall."""
+
     def mask(self, pos):
-        # Cylinder axis is z; radius is sqrt(x^2 + y^2)
-        r = np.sqrt(pos[:, 0] ** 2 + pos[:, 1] ** 2)
-        y = pos[:, 2]
-
-        in_r = (r >= casing_radius) & (r <= fillet_rc)
-        collar = in_r & (y >= y0) & (y <= fillet_y_start)
-
-        in_arc_box = in_r & (y > fillet_y_start) & (y <= fillet_yc)
-        outside_arc = (r - fillet_rc) ** 2 + (y - fillet_yc) ** 2 >= fillet_r ** 2
-        return collar | (in_arc_box & outside_arc)
+        y, r = _axial_and_radius(self, pos)
+        rc = self.casing_radius + self.fillet_r
+        yc = self.fillet_y_start + self.fillet_r
+        in_r = (r >= self.casing_radius) & (r <= rc)
+        collar = in_r & (y >= self.y_min) & (y <= self.fillet_y_start)
+        arc = (in_r & (y > self.fillet_y_start) & (y <= yc)
+               & ((r - rc) ** 2 + (y - yc) ** 2 >= self.fillet_r ** 2))
+        return collar | arc
 
 
 class vacuum_cavity:
-    """Low-density annular cavity, cavity_r_in <= r <= cavity_r_out."""
+    """Low-density annulus r_in <= r <= r_out, y_min <= y <= y_max."""
 
     def mask(self, pos):
-        r = np.sqrt(pos[:, 0] ** 2 + pos[:, 1] ** 2)
-        y = pos[:, 2]
-        return ((r >= cavity_r_in) & (r <= cavity_r_out)
-                & (y >= cavity_y_min) & (y <= cavity_y_max))
+        y, r = _axial_and_radius(self, pos)
+        return ((r >= self.r_in) & (r <= self.r_out)
+                & (y >= self.y_min) & (y <= self.y_max))
 
 
-class v_shells:
+class _BubbleMask:
+    def _points(self, pos):
+        """Sample positions in the bubble frame (column axis = z)."""
+        if self.dim == 1:
+            pts = np.zeros_like(pos)
+            pts[:, 2] = pos[:, 0]
+            return pts
+        if self.dim == 3:
+            return pos[:, [0, 2, 1]]            # column axis y -> third coordinate
+        return pos
+
+    def _classify(self, pos, layer):
+        return bubbles.classify(bubbles.load(self.bubble_file), self._points(pos), layer)
+
+
+class v_shells(_BubbleMask):
     def mask(self, pos):
-        return bubble_regions.classify_outer_shell_points(pos)
+        return self._classify(pos, "outer")
 
 
-class glass_shells:
+class glass_shells(_BubbleMask):
     def mask(self, pos):
-        return bubble_regions.classify_inner_shell_points(pos)
+        return self._classify(pos, "inner")
 
 
-class voids:
+class voids(_BubbleMask):
     def mask(self, pos):
-        return bubble_regions.classify_center_points(pos)
+        return self._classify(pos, "center")
+
+
+_drive_cache = {}
+
+
+def drive_temperature(t, drive_file=DRIVE_FILE, time_scale=DRIVE_TIME_SCALE,
+                      temp_scale=DRIVE_TEMP_SCALE, off_time=DRIVE_OFF_TIME, t_amb=T0):
+    """Drive radiation temperature (K) at time t (s); ambient after off_time."""
+    key = (str(drive_file), time_scale, temp_scale, off_time, t_amb)
+    if key not in _drive_cache:
+        d = np.loadtxt(drive_file)
+        _drive_cache[key] = (np.append(d[:, 0] * time_scale, off_time),
+                             np.append(d[:, 1] * temp_scale * EV_TO_K, t_amb))
+    times, temps = _drive_cache[key]
+    return np.interp(t, times, temps)
 
 
 class rad_bc:
-    """Foam-only radiation drive on the inner x2 face (y = y0)."""
+    """Foam-only radiation drive on the drive face; ambient elsewhere.
+
+    Used by both <diffusion/python_bc> and <radiation_transport/python_bc>. pos holds
+    raw mesh coordinates. On the 2-D / 3-D face the drive has a hard cutoff at the foam
+    radius (R = pos[:, 0] in RZ, hypot(x, z) in 3-D); the 1-D face is a single point on
+    the axis.
+    """
 
     def rad_temperature(self, t, face, pos, T):
-        if face == "inner_x2":
-            # Radial (x1) ghost-cell coordinate: self.x if provided, else column 0
-            r = pos[:, getattr(self, "x", 0)]
-            # Uniform drive across the foam face with a hard cutoff at the foam radius:
-            # Tdrive(t) for r <= foam_radius, ambient outside. This replaces a tanh of
-            # steepness 100, which smoothed the step over ~foam_radius/100 = 4.6 um
-            # (under one 6.64 um base cell, so the two differ only in the single ghost
-            # cell straddling r = foam_radius).
-            T[:] = np.where(r <= foam_radius, Tdrive(t), T0)
-        else:
-            T[:] = T0
+        if face != self.drive_face:
+            T[:] = self.T0
+            return
+        Td = drive_temperature(t, self.drive_file, self.time_scale, self.temp_scale,
+                               self.off_time, self.T0)
+        if self.dim == 1:
+            T[:] = Td
+            return
+        r = np.hypot(pos[:, 0], pos[:, 2]) if self.dim == 3 else pos[:, 0]
+        T[:] = np.where(r <= self.foam_radius, Td, self.T0)
 
 
-# ============================================================================
-# 9. OPTIONAL DIAGNOSTIC
-# ============================================================================
-def plot_drive(fname="output/drive_profile.png"):
-    """Plot T(t) at the drive face and the radial profile at y = y0."""
+# ========================================================================================
+# 6. OPTIONAL DIAGNOSTIC
+# ========================================================================================
+def plot_drive(args, fname="output/drive_profile.png"):
+    """T(t) at the drive face, and (2-D) the radial profile across it."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
     Path(fname).parent.mkdir(parents=True, exist_ok=True)
     fig, axs = plt.subplots(1, 2, figsize=(12, 4.5))
+    t = np.linspace(0.0, max(args.tlim, DRIVE_OFF_TIME), 2000)
+    axs[0].plot(t * 1e9, drive_temperature(t) / EV_TO_K, lw=2)
+    axs[0].axhline(T0 / EV_TO_K, color="gray", ls="--", lw=1, label=f"T0 = {T0:g} K")
+    axs[0].set(xlabel="time [ns]", ylabel="drive temperature [eV]",
+               title="Drive temperature vs time")
 
-    # (1) Drive temperature vs time
-    ax = axs[0]
-    t = np.linspace(0.0, tlim, 2000)
-    ax.plot(t * 1e9, Tdrive(t) / eV2K, lw=2, label="Tdrive(t) (interpolated)")
-    ax.plot(drive_times_s * 1e9, drive_temps_K / eV2K, "o", ms=3, alpha=0.6, label="table points")
-    ax.axhline(T0 / eV2K, color="gray", ls="--", lw=1, label=f"T0 = {T0:g} K")
-    ax.set_xlabel("time [ns]")
-    ax.set_ylabel("drive temperature [eV]")
-    ax.set_title("Drive temperature vs time")
-    ax.grid(alpha=0.3)
-    ax.legend()
-
-    # (2) Radial profile at the drive face
-    ax = axs[1]
-    r = np.linspace(0.0, x1, 1000)
+    bc = rad_bc()
+    bc.__dict__.update(drive_face="inner_x2", dim=2, foam_radius=FOAM_RADIUS, T0=T0,
+                       drive_file=DRIVE_FILE, time_scale=DRIVE_TIME_SCALE,
+                       temp_scale=DRIVE_TEMP_SCALE, off_time=DRIVE_OFF_TIME)
+    r = np.linspace(0.0, R_MAX, 1000)
     pos = np.zeros((r.size, 3))
     pos[:, 0] = r
-    bc = rad_bc()
     for tt in [0.0, 2e-9, 5e-9, 1e-8, 2e-8]:
-        Tface = np.empty_like(r)
-        bc.rad_temperature(tt, "inner_x2", pos, Tface)
-        ax.plot(r * 10, Tface / eV2K, label=f"t = {tt * 1e9:g} ns")
-    ax.axvline(foam_radius * 10, color="k", ls=":", lw=1, label="foam radius")
-    ax.set_xlabel("r [mm]")
-    ax.set_ylabel("drive temperature [eV]")
-    ax.set_title("Radial drive profile at y = y0")
-    ax.grid(alpha=0.3)
-    ax.legend(fontsize=8)
-
+        T = np.empty_like(r)
+        bc.rad_temperature(tt, "inner_x2", pos, T)
+        axs[1].plot(r * 10, T / EV_TO_K, label=f"t = {tt * 1e9:g} ns")
+    axs[1].axvline(FOAM_RADIUS * 10, color="k", ls=":", lw=1, label="foam radius")
+    axs[1].set(xlabel="r [mm]", ylabel="drive temperature [eV]",
+               title="Radial drive profile (2-D face)")
+    for ax in axs:
+        ax.grid(alpha=0.3)
+        ax.legend(fontsize=8)
     fig.tight_layout()
     fig.savefig(fname, dpi=150)
     plt.close(fig)
@@ -1130,6 +756,7 @@ def plot_drive(fname="output/drive_profile.png"):
 
 
 if __name__ == "__main__":
-    make_input()
-    riot.input.generate_input()
-    # plot_drive()
+    _args = resolve_args(build_parser().parse_args())
+    make_input(_args)
+    if _args.plot_drive:
+        plot_drive(_args)
