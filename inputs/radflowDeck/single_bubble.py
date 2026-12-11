@@ -15,8 +15,10 @@
 """One radflow001 microballoon (23/25 um glass, 0.1 um V, air void) in a cube of its
 SiO2 foam: does the V shell need to be geometrically resolved? 3-D Cartesian build.
 
-Cube: 48^3 cells at radflow001's level-4 dx (0.83 um) = 39.84 um; the bubble is 12.9%
-of the volume. --level uses radflow001's numbering, so the cell sizes match it exactly.
+Domain: exactly ONE base meshblock of radflow001 (16^3 cells of 6.641 um = 106.25 um
+cube), with the bubble centred in it (on the cube centre, which is a cell corner at every
+level). The bubble is 0.68% of the volume. --level is the mesh numlevel, identical to
+radflow001's, so every level has the same cell size and block size as the full deck.
 
   L   dx (um)  cells across V  default sub    cells
   5    0.415       0.24            6          7e5     smeared (production)
@@ -59,11 +61,11 @@ from random_spherical_regions import SphericalRegions   # noqa: E402
 # 1. GEOMETRY
 # ========================================================================================
 UM = 1.0e-4
-BASE_LEVEL = 4                                   # radflow001 level of this mesh's base
-NX_BOX = 48                                      # base cells across the cube
-DX_BASE = deck.DX_BASE / 2 ** (BASE_LEVEL - 1)   # 0.830 um
-BOX = NX_BOX * DX_BASE                           # 39.84 um
+NX_BOX = deck.NX_BLOCK                           # one radflow001 base block: 16 cells
+DX_BASE = deck.DX_BASE                           # radflow001 base cell, 6.641 um
+BOX = NX_BOX * DX_BASE                           # 106.25 um
 HALF = 0.5 * BOX
+CENTER = np.zeros(3)                             # bubble at the cube centre
 SPEC = bubbles.bubble_spec(True, 1.0, foam_radius=1.0, z_min=-1.0, z_max=1.0,
                            volume_fraction=0.025)          # radii only
 R_CORE, R_MID, R_OUT = SPEC.r_core, SPEC.r_middle, SPEC.r_outer[1]
@@ -92,15 +94,11 @@ def build_parser():
 
     g = p.add_argument_group("resolution")
     g.add_argument("--level", type=int, required=True,
-                   help=f"Finest level, numbered as in radflow001 (>= {BASE_LEVEL}); "
-                        "5 = production (smeared V), 9 = resolved V")
+                   help="Mesh numlevel, as in radflow001: 5 = production (smeared "
+                        "V), 9 = resolved V")
     g.add_argument("--sub", type=int, default=None,
                    help="Sub-cell depth (regions nlev_max); default = smallest giving "
                         ">= 8 samples across the V shell")
-    g.add_argument("--offset", type=float, nargs=3, default=(0.0, 0.0, 0.0),
-                   metavar=("X", "Y", "Z"),
-                   help="Bubble offset from the cube centre, in base cells (grid "
-                        "alignment test, e.g. 0.37 0.21 0.13)")
 
     g = p.add_argument_group("physics (same options as radflow001)")
     g.add_argument("--rad", choices=["none", "diffusion", "sn"], default="none",
@@ -125,8 +123,8 @@ def build_parser():
 
 
 def resolve_args(args):
-    if args.level < BASE_LEVEL:
-        raise SystemExit(f"--level must be >= {BASE_LEVEL} (this mesh's base level)")
+    if args.level < 1:
+        raise SystemExit("--level must be >= 1")
     if args.sub is None:
         args.sub = default_sub(args.level)
     if not args.ionization:
@@ -134,10 +132,7 @@ def resolve_args(args):
                              "analytic_electrons") if getattr(args, n)]
         if needs:
             raise SystemExit(f"{needs} require --ionization")
-    args.center = np.asarray(args.offset) * DX_BASE
-    if np.any(np.abs(args.center) + R_OUT > HALF):
-        raise SystemExit("--offset pushes the bubble out of the cube")
-    args.tag = f"L{args.level}_s{args.sub}" + ("_off" if np.any(args.center) else "")
+    args.tag = f"L{args.level}_s{args.sub}"
     args.eos_file = str(Path(args.eos_file).expanduser().resolve())
     args.opac_file = str(Path(args.opac_file).expanduser().resolve())
     args.rin = str(Path(args.rin).resolve() if args.rin
@@ -151,11 +146,10 @@ def resolve_args(args):
 def make_input(args):
     import riot
 
-    numlevel = args.level - BASE_LEVEL + 1
+    numlevel = args.level
     dx = dx_at(args.level)
-    print(f"[mesh] cube {BOX / UM:.2f} um = {NX_BOX}^3 base cells of {DX_BASE / UM:.3f} um; "
-          f"radflow001 level {args.level} -> numlevel {numlevel}, finest dx "
-          f"{dx / UM:.4f} um")
+    print(f"[mesh] cube {BOX / UM:.2f} um = one {NX_BOX}^3 block of {DX_BASE / UM:.3f} um "
+          f"cells; numlevel {numlevel}, finest dx {dx / UM:.4f} um; bubble at the centre")
     print(f"[mesh] cells across V {V_THICK / dx:.2f}, glass {GLASS_THICK / dx:.2f}; "
           f"sub {args.sub} -> {V_THICK / (dx / 2 ** args.sub):.1f} samples across V; "
           f"V {'resolved' if V_THICK / dx >= 2 else 'unresolved (smeared)'}")
@@ -186,14 +180,14 @@ def make_input(args):
                nx3=deck.NX_BLOCK)
     riot.input("regions", nlev_min=0, nlev_max=args.sub)
 
-    # radflow001's materials. V / glass refine to the finest level. The foam's level
-    # (2 in radflow001) is below this mesh's base, so it is not refined here.
-    deck.setup_materials(riot, args, levels={"v": (-1, -1), "glass": (-1, -1),
-                                             "foam": (0, 0), "foam_air": (0, 0)})
+    # radflow001's materials and refinement levels, unchanged (V / glass to the finest)
+    deck.setup_materials(riot, args)
 
     # Regions: foam everywhere, then V shell, glass shell, void
     p0 = args.p0
     pt = dict(c_m_pressure=p0, c_m_temperature=deck.T0)
+    gas = dict(c_m_pressure=p0, c_m_rho=deck.VOID_RHO)   # void: near-vacuum, T from EOS
+    deck.gas_temperature(args.eos_file, p0, deck.VOID_RHO, "void air")
     f_foam, f_air = deck.foam_volume_fractions(args.eos_file, p0)
     foam, foam_air = deck.MATID["foam"], deck.MATID["foam_air"]
     riot.input("region0", name="foam", mask_type="background", matid=[foam, foam_air],
@@ -201,12 +195,12 @@ def make_input(args):
                   f"c_c_mat_volume_fraction_{foam_air}": f_air,
                   f"c_m_pressure_{foam}": p0, f"c_m_temperature_{foam}": deck.T0,
                   f"c_m_pressure_{foam_air}": p0, f"c_m_temperature_{foam_air}": deck.T0})
-    bubble = dict(cx=float(args.center[0]), cy=float(args.center[1]),
-                  cz=float(args.center[2]), r_core=R_CORE, r_middle=R_MID, r_outer=R_OUT)
+    bubble = dict(cx=float(CENTER[0]), cy=float(CENTER[1]), cz=float(CENTER[2]), r_core=R_CORE, r_middle=R_MID, r_outer=R_OUT)
     for i, (name, mat) in enumerate((("bubble_v", "v"), ("bubble_glass", "glass"),
                                      ("bubble_void", "air")), start=1):
+        state = gas if mat == "air" else pt
         riot.input(f"region{i}", name=name, mask_type="python",
-                   matid=deck.MATID[mat], **pt)
+                   matid=deck.MATID[mat], **state)
         riot.input(f"{name}/params", **bubble)
 
     # radflow001's physics; the whole inner_x2 face is driven

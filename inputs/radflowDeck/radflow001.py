@@ -87,13 +87,19 @@ import bubbles  # noqa: E402  (pure numpy; needed at run time by the masks)
 EV_TO_K = 11604.5
 
 # ---- Ambient state ----
-# EVERY region -- solids and all the gas (foam pores, bubble voids, cavity, background)
-# -- starts at the same pressure p0 (--p0) and temperature T0; the EOS sets each
-# density. The gas density scales with p0 at fixed T0, so a low p0 makes all of it
-# vacuum-like together: air at 300 K is ~1.2e-3 g/cc at 1 atm, ~1.2e-6 at 1e3 dyn/cm^2.
-# The foam stays at RHO_FOAM_TARGET bulk density (almost pure SiO2 at low p0).
-P0 = 1e3                 # dyne/cm^2 (~1 mbar; 1 atm = 1.01325e6)
+# The pressure is p0 (--p0) everywhere.
+#  * Solids and the foam (SiO2 + the air in its pores) are at T0; the EOS sets their
+#    densities. The pore air shares every foam cell with SiO2, so it must not be too thin:
+#    the SiO2 / pore-air density ratio makes those mixed cells stiff (1e3 dyn/cm^2 =
+#    1.2e-6 g/cc pore air made the Sn / ionization solves fail; 1 atm = 1.2e-3 runs).
+#  * The pure-gas regions (cavity, bubble voids, background) are near-vacuum instead:
+#    each at its own density below, at p0, so they start hotter (T from the EOS,
+#    ~3600 K for 1e-4 g/cc at 1 atm). They are single-material cells and keep their own T.
+P0 = 1.01325e6           # dyne/cm^2 (1 atm)
 T0 = 300.0               # K
+CAVITY_RHO = 1e-4        # g/cc, cavity between the foam and the Al sleeve
+VOID_RHO = 1e-4          # g/cc, bubble voids
+BACKGROUND_RHO = 1e-4    # g/cc, background air (everything outside the parts)
 RHO_FOAM_TARGET = 0.06   # g/cc, homogenized foam (SiO2 + trapped air) bulk density
 
 # ---- Part geometry (cm). Axial coordinate: drive face at AXIAL_MIN. ----
@@ -158,6 +164,11 @@ NUMLEV_3D = 3
 # > 0: it aborts with "empty cell" (pte_closure_general.cpp) because the root TreeCell
 # corners are never filled before refine_to().
 REGIONS_NLEV_MAX = {"smeared": 6, "resolved": 2}
+# 1-D is always a uniform grid (no AMR) at the V-resolved cell size everywhere: the
+# numlev that resolves the V shell (9 -> 0.026 um, ~3.9 cells across 0.1 um) applied to
+# the whole column, 256 x 2^8 = 65,536 cells. Blocks are larger than in 2-D / 3-D since
+# 1-D blocks are cheap; NX_AXIAL x 2^(numlev-1) must stay a multiple of NX_BLOCK_1D.
+NX_BLOCK_1D = 256
 
 # ---- Run control ----
 # Radiation sets the step (dt_ratio_hyperbolic x the light-crossing time of the finest
@@ -195,13 +206,14 @@ def build_parser():
                    help="S_n angular level (latlon in RZ: 4*n^2 angles; "
                         "geodesic in Cartesian 1-D/3-D: 10*n^2+2)")
     g.add_argument("--nlevels", type=int, default=None,
-                   help="Force the number of mesh levels (default: set by --v_shell)")
+                   help="Force the number of mesh levels (default: set by --v_shell). "
+                        "1-D: the uniform grid uses this level's cell size everywhere")
     g.add_argument("--tlim", type=float, default=TLIM, help="End time (s)")
 
     g = p.add_argument_group("initial state")
     g.add_argument("--p0", type=float, default=P0,
-                   help="Uniform initial pressure, dyne/cm^2, with T = T0 everywhere; "
-                        "sets how vacuum-like the gas is (1 atm = 1.01325e6)")
+                   help="Uniform initial pressure, dyne/cm^2 (1 atm = 1.01325e6); also "
+                        "sets the foam pore-air density (solids and foam at T0)")
 
     g = p.add_argument_group("electron / ion physics")
     g.add_argument("--ionization", action=on_off, default=True,
@@ -224,7 +236,7 @@ def build_parser():
                    help="3-D bubble loading of the foam column (0.025 - 0.077)")
     g.add_argument("--v_shell", choices=["smeared", "resolved"], default="smeared",
                    help="smeared: sub-cell volume fractions; resolved: refine until the "
-                        "V shell is resolved (much smaller dt)")
+                        "V shell is resolved (much smaller dt). 1-D is always resolved")
     g.add_argument("--min_cells_across_v_shell", type=float, default=2.0)
 
     g = p.add_argument_group("files")
@@ -271,7 +283,7 @@ def build_geometry(args):
     def levels_to_resolve(target_dx):
         return 1 + max(0, int(np.ceil(np.log2(DX_BASE / target_dx) - 1e-9)))
 
-    v_shell = args.v_shell
+    v_shell = "resolved" if args.dim == 1 else args.v_shell
     if args.nlevels is not None:
         numlev = args.nlevels
     elif v_shell == "resolved":
@@ -309,6 +321,14 @@ def build_geometry(args):
                             f"x{n}max": d["xmax"], f"ix{n}_bc": d["ibc"],
                             f"ox{n}_bc": d["obc"]})
     geo["meshblock"] = {f"nx{n}": NX_BLOCK if n <= args.dim else 1 for n in (1, 2, 3)}
+    if args.dim == 1:
+        # Uniform grid at the finest cell size; no refinement
+        geo["mesh"]["nx1"] = NX_AXIAL * 2 ** (numlev - 1)
+        geo["meshblock"]["nx1"] = min(NX_BLOCK_1D, geo["mesh"]["nx1"])
+        if geo["mesh"]["nx1"] % geo["meshblock"]["nx1"]:
+            raise SystemExit(f"1-D: {geo['mesh']['nx1']} cells is not a multiple of "
+                             f"the {geo['meshblock']['nx1']}-cell block size")
+        geo.update(numlev=1, refinement="none", uniform_level=numlev)
 
     # Face the drive enters through, in riot's naming and as an index into the
     # [ix1, ox1, ix2, ox2, ix3, ox3] list the diffusion package uses.
@@ -340,6 +360,24 @@ def foam_volume_fractions(eos_file, p0):
     print(f"[EOS] bulk density check = {m_foam + m_air:.6f} g/cc "
           f"(target {RHO_FOAM_TARGET}); air mass fraction = {m_air / (m_foam + m_air):.3e}")
     return f_foam, 1.0 - f_foam
+
+
+def gas_temperature(eos_file, p0, rho, label="air"):
+    """Temperature (K) of air at density rho and pressure p0 (bisection in log T)."""
+    import singularity_eos as seos
+    eos = seos.SpinerEOSDependsRhoT(filename=eos_file, matid=MATERIALS[MATID["air"]][1])
+    lam = np.zeros(1)
+    lo, hi = 1.0, 1.0e9
+    for _ in range(200):
+        mid = np.sqrt(lo * hi)
+        if eos.PressureFromDensityTemperature(rho, mid, lam) > p0:
+            hi = mid
+        else:
+            lo = mid
+    T = np.sqrt(lo * hi)
+    print(f"[EOS] {label}: rho = {rho:.4g} g/cc at p0 = {p0:.4g} "
+          f"-> T = {T:.4g} K ({T / EV_TO_K:.3g} eV)")
+    return T
 
 
 # ========================================================================================
@@ -453,7 +491,13 @@ def make_input(args):
 def setup_regions(riot, args, geo, bubble_file):
     ids = count()
     p0 = args.p0
-    pt = dict(c_m_pressure=p0, c_m_temperature=T0)   # every region's initial state
+    pt = dict(c_m_pressure=p0, c_m_temperature=T0)   # solids and foam
+    # Pure-gas regions: density at p0, T from the EOS
+    gas = {}
+    for name, rho in (("background", BACKGROUND_RHO), ("voids", VOID_RHO),
+                      ("cavity", CAVITY_RHO)):
+        gas[name] = dict(c_m_pressure=p0, c_m_rho=rho)
+        gas_temperature(args.eos_file, p0, rho, f"{name} air")
     axial_axis = {1: 0, 2: 2, 3: 1}[args.dim]   # which Cartesian component is axial
 
     def region(name, matid, mask_type, **kw):
@@ -472,7 +516,7 @@ def setup_regions(riot, args, geo, bubble_file):
 
     walls = args.dim >= 2   # casing, sleeve, fillet and cavity never touch the 1-D axis
 
-    region("air", MATID["air"], "background", **pt)
+    region("air", MATID["air"], "background", **gas["background"])
 
     if walls:
         cyl("al_cylinder", MATID["al"], CASING_RADIUS,
@@ -501,16 +545,16 @@ def setup_regions(riot, args, geo, bubble_file):
     params = dict(bubble_file=str(bubble_file))
     python_region("v_shells", MATID["v"], params)
     python_region("glass_shells", MATID["glass"], params)
-    python_region("voids", MATID["air"], params)
+    python_region("voids", MATID["air"], params, **gas["voids"])
 
-    # Cavity LAST so it overrides what it overlaps; air at (p0, T0) like the foam pores
-    # and bubble voids.
+    # Cavity LAST so it overrides what it overlaps; near-vacuum air like the voids.
     # NOTE: OPAC_RHO_MIN floors the absorption density, so it absorbs like air at that
     # density rather than being transparent (give it its own opac "none" material
     # for a true void).
     if walls:
         python_region("vacuum_cavity", MATID["air"], dict(
-            r_in=CAVITY_R_IN, r_out=CAVITY_R_OUT, y_min=AXIAL_MIN - MARGIN, y_max=Y_SPLIT))
+            r_in=CAVITY_R_IN, r_out=CAVITY_R_OUT, y_min=AXIAL_MIN - MARGIN, y_max=Y_SPLIT),
+            **gas["cavity"])
 
 
 def setup_ionization(riot, args):
@@ -595,6 +639,10 @@ def print_summary(args, geo):
     print(f"[domain] axial {AXIAL_MIN:.5g} .. {AXIAL_MAX:.5g} cm "
           f"({10 * (AXIAL_MAX - AXIAL_MIN):.4g} mm), base dx = {1e4 * DX_BASE:.3f} um, "
           f"mesh {' x '.join(str(geo['mesh'][f'nx{n}']) for n in (1, 2, 3))}")
+    if args.dim == 1:
+        print(f"[mesh] 1-D uniform grid: {geo['mesh']['nx1']:,} cells in "
+              f"{geo['mesh']['nx1'] // geo['meshblock']['nx1']} blocks of "
+              f"{geo['meshblock']['nx1']}, dx = level-{geo['uniform_level']} cell everywhere")
     print(f"[mesh] v_shell='{geo['v_shell']}': numlev {geo['numlev']}, finest cell "
           f"{1e4 * geo['dx_finest']:.4f} um, V shell "
           f"{1e4 * geo['spec'].v_shell_thickness:.4f} um "
