@@ -183,22 +183,24 @@ def make_input(args):
     # radflow001's materials and refinement levels, unchanged (V / glass to the finest)
     deck.setup_materials(riot, args)
 
-    # Regions: foam everywhere, then V shell, glass shell, void
+    # Regions: foam everywhere, then V shell, glass shell, void. Density + temperature
+    # everywhere, as in radflow001 (see its "Ambient state" note).
     p0 = args.p0
-    pt = dict(c_m_pressure=p0, c_m_temperature=deck.T0)
-    gas = dict(c_m_pressure=p0, c_m_rho=deck.VOID_RHO)   # void: near-vacuum, T from EOS
-    deck.gas_temperature(args.eos_file, p0, deck.VOID_RHO, "void air")
-    f_foam, f_air = deck.foam_volume_fractions(args.eos_file, p0)
+    rho = deck.ambient_densities(args.eos_file, p0)
+    # void: cold near-vacuum, own density at T0 (below p0)
+    gas = deck.gas_state(args.eos_file, deck.VOID_RHO, p0, "void air")
+    f_foam, f_air = deck.foam_volume_fractions(rho)
     foam, foam_air = deck.MATID["foam"], deck.MATID["foam_air"]
     riot.input("region0", name="foam", mask_type="background", matid=[foam, foam_air],
                **{f"c_c_mat_volume_fraction_{foam}": f_foam,
                   f"c_c_mat_volume_fraction_{foam_air}": f_air,
-                  f"c_m_pressure_{foam}": p0, f"c_m_temperature_{foam}": deck.T0,
-                  f"c_m_pressure_{foam_air}": p0, f"c_m_temperature_{foam_air}": deck.T0})
+                  f"c_m_rho_{foam}": rho["foam"], f"c_m_temperature_{foam}": deck.T0,
+                  f"c_m_rho_{foam_air}": rho["foam_air"],
+                  f"c_m_temperature_{foam_air}": deck.T0})
     bubble = dict(cx=float(CENTER[0]), cy=float(CENTER[1]), cz=float(CENTER[2]), r_core=R_CORE, r_middle=R_MID, r_outer=R_OUT)
     for i, (name, mat) in enumerate((("bubble_v", "v"), ("bubble_glass", "glass"),
                                      ("bubble_void", "air")), start=1):
-        state = gas if mat == "air" else pt
+        state = gas if mat == "air" else dict(c_m_rho=rho[mat], c_m_temperature=deck.T0)
         riot.input(f"region{i}", name=name, mask_type="python",
                    matid=deck.MATID[mat], **state)
         riot.input(f"{name}/params", **bubble)

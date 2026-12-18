@@ -87,14 +87,25 @@ import bubbles  # noqa: E402  (pure numpy; needed at run time by the masks)
 EV_TO_K = 11604.5
 
 # ---- Ambient state ----
-# The pressure is p0 (--p0) everywhere.
-#  * Solids and the foam (SiO2 + the air in its pores) are at T0; the EOS sets their
-#    densities. The pore air shares every foam cell with SiO2, so it must not be too thin:
-#    the SiO2 / pore-air density ratio makes those mixed cells stiff (1e3 dyn/cm^2 =
+# Everything starts at T0.
+#  * Solids and the foam (SiO2 + the air in its pores) are at p0 (--p0); the EOS sets
+#    their densities. The pore air shares every foam cell with SiO2, so it must not be too
+#    thin: the SiO2 / pore-air density ratio makes those mixed cells stiff (1e3 dyn/cm^2 =
 #    1.2e-6 g/cc pore air made the Sn / ionization solves fail; 1 atm = 1.2e-3 runs).
-#  * The pure-gas regions (cavity, bubble voids, background) are near-vacuum instead:
-#    each at its own density below, at p0, so they start hotter (T from the EOS,
-#    ~3600 K for 1e-4 g/cc at 1 atm). They are single-material cells and keep their own T.
+#  * The pure-gas regions (cavity, bubble voids, background) are cold near-vacuum: each
+#    at its own density below and T0, so BELOW p0 (~0.085 atm for 1e-4 g/cc). Matching
+#    p0 instead would make them ~3500 K, and every gas / solid interface cell would then
+#    hold a hot gas and a cold solid that the mixed-cell PTE forces to one temperature
+#    (a pressure drop there at t = 0, and Te != Ti in 2T). The pressure jump this leaves
+#    against the solids moves them negligibly over the run (glass / Al are ~1e4x denser).
+#
+# Every region is handed to riot as DENSITY + TEMPERATURE (c_m_rho + c_m_temperature),
+# never pressure: the solid / foam densities that give p0 are solved here, once, on the
+# total SESAME table. riot then takes the rhoT init path with --no-ionization and the
+# rhoTiEquil path with --ionization, which give the same density, T = Ti = Te and total
+# energy (the zsplit ion + electron parts sum to the total table). Giving riot p0 instead
+# sends the two modes through different (P, T) -> rho root finders (different brackets
+# and guesses), which can land on different density branches for the solids.
 P0 = 1.01325e6           # dyne/cm^2 (1 atm)
 T0 = 300.0               # K
 CAVITY_RHO = 1e-4        # g/cc, cavity between the foam and the Al sleeve
@@ -141,6 +152,14 @@ MATERIALS = {
     6: ("foam_air", 5030, "scsio2", (2, 2)),
 }
 MATID = {v[0]: k for k, v in MATERIALS.items()}
+# Handbook densities (g/cc) of the condensed materials. Used ONLY to bracket the EOS
+# density solve at (p0, T0) to within a factor RHO_REF_SPAN, which keeps it on the solid
+# branch; the density riot gets is the EOS one. The gases (air, foam_air) are bracketed
+# around their ideal-gas density instead.
+RHO_REF = {"foam": 2.2, "glass": 2.2, "v": 6.1, "al": 2.7, "al_liner": 2.7}
+RHO_REF_SPAN = 2.0
+AIR_MOLAR_MASS = 28.96           # g/mol
+R_GAS = 8.314462618e7            # erg / (mol K)
 OPAC_TEMP_MIN = 1.2e4            # K, floor on the temperature used for opacities
 OPAC_RHO_MIN = 2e-6              # g/cc, floor on the density used for opacities
 
@@ -212,8 +231,9 @@ def build_parser():
 
     g = p.add_argument_group("initial state")
     g.add_argument("--p0", type=float, default=P0,
-                   help="Uniform initial pressure, dyne/cm^2 (1 atm = 1.01325e6); also "
-                        "sets the foam pore-air density (solids and foam at T0)")
+                   help="Initial pressure of the solids and foam (sets their densities, "
+                        "incl. the foam pore air), dyne/cm^2 (1 atm = 1.01325e6). The "
+                        "pure-gas regions are at T0 and their own density instead")
 
     g = p.add_argument_group("electron / ion physics")
     g.add_argument("--ionization", action=on_off, default=True,
@@ -338,46 +358,74 @@ def build_geometry(args):
     return geo
 
 
-def foam_volume_fractions(eos_file, p0):
-    """Foam / trapped-air volume fractions giving RHO_FOAM_TARGET in p0/T0 equilibrium,
-    from the EOS densities rather than forcing the target density onto pure foam."""
+def density_at(eos_file, label, p, T, rho_ref, span):
+    """Density (g/cc) of material `label` at pressure p and temperature T: bisection in
+    log rho over rho_ref/span .. rho_ref*span, so the root found is the one on the branch
+    rho_ref sits on (the condensed one for solids)."""
     import singularity_eos as seos
+    eos = seos.SpinerEOSDependsRhoT(filename=eos_file, matid=MATERIALS[MATID[label]][1])
+    lam = np.zeros(1)
 
-    def rho_at(sesame_id):
-        eos = seos.SpinerEOSDependsRhoT(filename=eos_file, matid=sesame_id)
-        rho, _ = eos.DensityEnergyFromPressureTemperature(p0, T0, np.zeros(1))
-        return rho
+    def dp(rho):
+        return float(eos.PressureFromDensityTemperature(rho, T, lam)) - p
 
-    rho_air, rho_foam = rho_at(MATERIALS[MATID["air"]][1]), rho_at(MATERIALS[MATID["foam"]][1])
+    lo, hi = rho_ref / span, rho_ref * span
+    if dp(lo) > 0.0 or dp(hi) < 0.0:
+        raise SystemExit(
+            f"[EOS] {label}: P(rho, T={T:g} K) does not cross p = {p:.4g} between "
+            f"{lo:.4g} and {hi:.4g} g/cc (P = {dp(lo) + p:.4g} .. {dp(hi) + p:.4g}); "
+            f"check its reference density / SESAME id")
+    for _ in range(200):
+        mid = np.sqrt(lo * hi)
+        if dp(mid) > 0.0:
+            hi = mid
+        else:
+            lo = mid
+    return np.sqrt(lo * hi)
+
+
+def ambient_densities(eos_file, p0):
+    """{label: density} of every material at (p0, T0), from the EOS."""
+    rho_ideal_air = p0 * AIR_MOLAR_MASS / (R_GAS * T0)
+    rho = {}
+    for label in MATID:
+        if label in RHO_REF:
+            rho[label] = density_at(eos_file, label, p0, T0, RHO_REF[label], RHO_REF_SPAN)
+            ref = f"(reference {RHO_REF[label]:g})"
+        else:   # air EOS: bracket around the ideal-gas density
+            rho[label] = density_at(eos_file, label, p0, T0, rho_ideal_air, 10.0)
+            ref = f"(ideal gas {rho_ideal_air:.4e})"
+        print(f"[EOS] {label:9s} rho = {rho[label]:.6e} g/cc at p0 = {p0:.4g}, "
+              f"T0 = {T0:g} K {ref}")
+    return rho
+
+
+def foam_volume_fractions(rho):
+    """Foam / trapped-air volume fractions giving RHO_FOAM_TARGET, from the (p0, T0) EOS
+    densities in `rho` (ambient_densities) rather than forcing the target density onto
+    pure foam."""
+    rho_air, rho_foam = rho["foam_air"], rho["foam"]
     f_foam = (RHO_FOAM_TARGET - rho_air) / (rho_foam - rho_air)
     if not 0.0 < f_foam < 1.0:
         raise SystemExit(f"foam volume fraction {f_foam:.6f} is outside (0, 1): check "
                          f"RHO_FOAM_TARGET against rho_air={rho_air:.4e}, "
                          f"rho_foam={rho_foam:.4e}")
-    print(f"[EOS] rho_air = {rho_air:.4e}, rho_foam = {rho_foam:.4e} g/cc at p0 = {p0:.4g}, T0 "
-          f"-> foam / air volume fractions {f_foam:.6f} / {1 - f_foam:.6f}")
+    print(f"[EOS] foam / air volume fractions {f_foam:.6f} / {1 - f_foam:.6f}")
     m_foam, m_air = f_foam * rho_foam, (1.0 - f_foam) * rho_air
     print(f"[EOS] bulk density check = {m_foam + m_air:.6f} g/cc "
           f"(target {RHO_FOAM_TARGET}); air mass fraction = {m_air / (m_foam + m_air):.3e}")
     return f_foam, 1.0 - f_foam
 
 
-def gas_temperature(eos_file, p0, rho, label="air"):
-    """Temperature (K) of air at density rho and pressure p0 (bisection in log T)."""
+def gas_state(eos_file, rho, p0, label="air"):
+    """Region state of a cold pure-gas region: air at density rho and T0. Prints the
+    pressure that gives (for the record; it is below p0 for near-vacuum gas)."""
     import singularity_eos as seos
     eos = seos.SpinerEOSDependsRhoT(filename=eos_file, matid=MATERIALS[MATID["air"]][1])
-    lam = np.zeros(1)
-    lo, hi = 1.0, 1.0e9
-    for _ in range(200):
-        mid = np.sqrt(lo * hi)
-        if eos.PressureFromDensityTemperature(rho, mid, lam) > p0:
-            hi = mid
-        else:
-            lo = mid
-    T = np.sqrt(lo * hi)
-    print(f"[EOS] {label}: rho = {rho:.4g} g/cc at p0 = {p0:.4g} "
-          f"-> T = {T:.4g} K ({T / EV_TO_K:.3g} eV)")
-    return T
+    p = float(eos.PressureFromDensityTemperature(rho, T0, np.zeros(1)))
+    print(f"[EOS] {label}: rho = {rho:.4g} g/cc at T0 = {T0:g} K -> P = {p:.4g} "
+          f"dyne/cm^2 ({p / p0:.3g} p0)")
+    return dict(c_m_rho=rho, c_m_temperature=T0)
 
 
 # ========================================================================================
@@ -491,13 +539,16 @@ def make_input(args):
 def setup_regions(riot, args, geo, bubble_file):
     ids = count()
     p0 = args.p0
-    pt = dict(c_m_pressure=p0, c_m_temperature=T0)   # solids and foam
-    # Pure-gas regions: density at p0, T from the EOS
-    gas = {}
-    for name, rho in (("background", BACKGROUND_RHO), ("voids", VOID_RHO),
-                      ("cavity", CAVITY_RHO)):
-        gas[name] = dict(c_m_pressure=p0, c_m_rho=rho)
-        gas_temperature(args.eos_file, p0, rho, f"{name} air")
+    # Every region gets density + temperature (see "Ambient state" at the top)
+    rho = ambient_densities(args.eos_file, p0)
+
+    def solid(label):   # solids and foam: EOS density at (p0, T0)
+        return dict(c_m_rho=rho[label], c_m_temperature=T0)
+
+    # Pure-gas regions: cold near-vacuum, own density at T0 (below p0)
+    gas = {name: gas_state(args.eos_file, rho_gas, p0, f"{name} air")
+           for name, rho_gas in (("background", BACKGROUND_RHO), ("voids", VOID_RHO),
+                                 ("cavity", CAVITY_RHO))}
     axial_axis = {1: 0, 2: 2, 3: 1}[args.dim]   # which Cartesian component is axial
 
     def region(name, matid, mask_type, **kw):
@@ -508,10 +559,10 @@ def setup_regions(riot, args, geo, bubble_file):
         for c, axis in zip("xyz", range(3)):
             ends[f"{c}0"] = a0 if axis == axial_axis else 0.0
             ends[f"{c}1"] = a1 if axis == axial_axis else 0.0
-        region(name, matid, "inside_cylinder", radius=radius, **ends, **(state or pt))
+        region(name, matid, "inside_cylinder", radius=radius, **ends, **state)
 
     def python_region(name, matid, params, **state):
-        region(name, matid, "python", **(state or pt))
+        region(name, matid, "python", **state)
         riot.input(f"{name}/params", dim=args.dim, **params)
 
     walls = args.dim >= 2   # casing, sleeve, fillet and cavity never touch the 1-D axis
@@ -520,20 +571,21 @@ def setup_regions(riot, args, geo, bubble_file):
 
     if walls:
         cyl("al_cylinder", MATID["al"], CASING_RADIUS,
-            AXIAL_MIN - MARGIN, AXIAL_MAX + MARGIN)
+            AXIAL_MIN - MARGIN, AXIAL_MAX + MARGIN, **solid("al"))
         python_region("al_fillet", MATID["al"], dict(
             casing_radius=CASING_RADIUS, fillet_r=FILLET_R,
-            fillet_y_start=AXIAL_MIN + FILLET_OFFSET, y_min=AXIAL_MIN))
+            fillet_y_start=AXIAL_MIN + FILLET_OFFSET, y_min=AXIAL_MIN), **solid("al"))
         # Al sleeve at the drive end; foam and cavity carve out its interior
         cyl("al_liner_cylinder", MATID["al_liner"], LINER_R_OUT,
-            AXIAL_MIN - MARGIN, Y_SPLIT)
+            AXIAL_MIN - MARGIN, Y_SPLIT, **solid("al_liner"))
 
     # Foam: SiO2 + trapped air in p0/T0 equilibrium at RHO_FOAM_TARGET bulk density
-    f_foam, f_air = foam_volume_fractions(args.eos_file, p0)
+    f_foam, f_air = foam_volume_fractions(rho)
     state = {}
-    for m, f in ((MATID["foam"], f_foam), (MATID["foam_air"], f_air)):
+    for label, f in (("foam", f_foam), ("foam_air", f_air)):
+        m = MATID[label]
         state.update({f"c_c_mat_volume_fraction_{m}": f,
-                      f"c_m_pressure_{m}": p0, f"c_m_temperature_{m}": T0})
+                      f"c_m_rho_{m}": rho[label], f"c_m_temperature_{m}": T0})
     cyl("foam_cylinder", [MATID["foam"], MATID["foam_air"]], FOAM_RADIUS,
         AXIAL_MIN - MARGIN, AXIAL_MAX + MARGIN, **state)
 
@@ -543,8 +595,8 @@ def setup_regions(riot, args, geo, bubble_file):
     for line in bubbles.report(reg, geo["spec"], args.dim):
         print(f"[bubbles] {line}")
     params = dict(bubble_file=str(bubble_file))
-    python_region("v_shells", MATID["v"], params)
-    python_region("glass_shells", MATID["glass"], params)
+    python_region("v_shells", MATID["v"], params, **solid("v"))
+    python_region("glass_shells", MATID["glass"], params, **solid("glass"))
     python_region("voids", MATID["air"], params, **gas["voids"])
 
     # Cavity LAST so it overrides what it overlaps; near-vacuum air like the voids.
