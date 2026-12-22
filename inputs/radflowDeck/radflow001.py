@@ -107,10 +107,10 @@ EV_TO_K = 11604.5
 # sends the two modes through different (P, T) -> rho root finders (different brackets
 # and guesses), which can land on different density branches for the solids.
 P0 = 1.01325e6           # dyne/cm^2 (1 atm)
-T0 = 300.0               # K
-CAVITY_RHO = 1e-4        # g/cc, cavity between the foam and the Al sleeve
-VOID_RHO = 1e-4          # g/cc, bubble voids
-BACKGROUND_RHO = 1e-4    # g/cc, background air (everything outside the parts)
+T0 = 273.15              # K
+CAVITY_RHO = 1.293e-3        # g/cc, cavity between the foam and the Al sleeve
+VOID_RHO = 1.293e-3          # g/cc, bubble voids
+BACKGROUND_RHO = 1.293e-3    # g/cc, background air (everything outside the parts)
 RHO_FOAM_TARGET = 0.06   # g/cc, homogenized foam (SiO2 + trapped air) bulk density
 
 # ---- Part geometry (cm). Axial coordinate: drive face at AXIAL_MIN. ----
@@ -194,9 +194,9 @@ NX_BLOCK_1D = 256
 # cell, ~1.4e-11 s at numlev 5). dt grows at most 2x per cycle, so dt_init far below
 # that only burns cycles.
 DT_INIT = 1e-15
-TLIM = 6e-9
+TLIM = 2.4e-8
 DT_OUTPUT = 2e-10
-DT_RESTART = 5e-9
+DT_RESTART = 2e-9
 NCYCLE_OUT = 50
 
 # ---- Radiation drive (time history in drive_tev.dat) ----
@@ -221,9 +221,9 @@ def build_parser():
                         "(must match the binary)")
     g.add_argument("--rad", required=True, choices=["diffusion", "sn"],
                    help="Radiation model")
-    g.add_argument("--sn_nlevel", type=int, default=2,
-                   help="S_n angular level (latlon in RZ: 4*n^2 angles; "
-                        "geodesic in Cartesian 1-D/3-D: 10*n^2+2)")
+    g.add_argument("--sn_nlevel", type=int, default=1,
+                   help="S_n angular level (latlon: 4*n^2 angles in RZ, "
+                        "8*n^2 in Cartesian 1-D/3-D)")
     g.add_argument("--nlevels", type=int, default=None,
                    help="Force the number of mesh levels (default: set by --v_shell). "
                         "1-D: the uniform grid uses this level's cell size everywhere")
@@ -513,7 +513,7 @@ def make_input(args):
     riot.input("riot", problem="region_pgen", verbose=False)
     riot.input("parthenon/job", problem_id=args.problem_id)
     riot.input("parthenon/output1", variables=output_variables(args), file_type="hdf5",
-               dt=DT_OUTPUT)
+               dt=DT_OUTPUT, hdf5_compression_level = 0)
     riot.input("parthenon/output2", file_type="rst", dt=DT_RESTART)
     riot.input("parthenon/time", nlim=-1, tlim=args.tlim, integrator="rk2",
                ncycle_out=NCYCLE_OUT, dt_init=DT_INIT)
@@ -668,13 +668,16 @@ def setup_sn(riot, args, drive_face_index):
                coupling=True,           # couples to T_e when --ionization is on
                affect_fluid=True,
                nlevel=args.sn_nlevel,
+               angular_mesh="latlon",
                opac_temp_min=OPAC_TEMP_MIN,
                opac_rho_min=OPAC_RHO_MIN,
                troot_tol=1e-4,
                troot_max_iter=50)
     riot.input("radiation_transport/jacobi",
                niter_limit=1000,
-               err_thr=1.0e-3,
+               err_thr_global=1.0e-3,
+               # made this change to try to improve convergence... default is 0.5
+               err_step_global=0,
                dt_ratio_hyperbolic=1.0e4,
                verbose=2,
                nreduce_limit=8, reduce_factor=2, ndiverge_limit=20)
