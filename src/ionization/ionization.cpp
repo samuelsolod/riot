@@ -667,11 +667,14 @@ parthenon::TaskCollection ConductionStep(Mesh *pmesh, parthenon::SimTime &tm,
 
     // holds solution
     auto &md_rhs = pmesh->mesh_data.Add(conduction_rhs_container, md, {delta::name()});
+    const std::string conduction_temperature_container =
+        (Species == TransportSpecies::Electron) ? "conduction_electron_temperature"
+                                                : "conduction_ion_temperature";
     using temperature =
         std::conditional_t<Species == TransportSpecies::Electron,
                            ccbulk::electron_temperature, ccbulk::temperature>;
     auto &md_temperature = pmesh->mesh_data.AddShallow(
-        "conduction_temperature", md_base, {temperature::name()});
+        conduction_temperature_container, md_base, {temperature::name()});
 
     // Build the solver base container from base on the multigrid partitions too
     RiotUtils::AddMultigridSolverContainers(pmesh, i, conduction_base_container,
