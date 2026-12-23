@@ -132,7 +132,13 @@ Packages_t RiotDriver::ProcessPackages(std::unique_ptr<ParameterInput> &pin) {
   if (do_levelsets) PARTHENON_REQUIRE(do_hydro, "Levelsets config. requires hydro.")
   if (do_gravity) PARTHENON_REQUIRE(do_hydro, "Gravity config. requires hydro.")
   if (do_ionization) PARTHENON_REQUIRE(do_hydro, "Ionization requires hydro.");
-  if (do_lasers) PARTHENON_REQUIRE(do_ionization, "Lasers requires ionization.");
+  if (do_lasers) {
+    PARTHENON_REQUIRE(do_ionization, "Lasers requires ionization.");
+    const bool advect_electron_entropy =
+        pin->GetOrAddBoolean("ionization", "advect_electron_entropy", false);
+    PARTHENON_REQUIRE(!advect_electron_entropy,
+                      "Electron entropy advection is incompatible with lasers.");
+  }
   if (do_prescribed_sources)
     PARTHENON_REQUIRE(do_hydro, "Prescribed sources requires hydro.");
   const bool do_mhd =
@@ -280,7 +286,11 @@ Packages_t RiotDriver::ProcessPackages(std::unique_ptr<ParameterInput> &pin) {
     OperatorSplitTasks.push_back(
         Ionization::ConductionStep<Ionization::TransportSpecies::Electron>);
     OperatorSplitTasks.push_back(
+        Ionization::RefreshDerivedStep<Ionization::TransportSpecies::Electron>);
+    OperatorSplitTasks.push_back(
         Ionization::ConductionStep<Ionization::TransportSpecies::Ion>);
+    OperatorSplitTasks.push_back(
+        Ionization::RefreshDerivedStep<Ionization::TransportSpecies::Ion>);
   }
   if (do_prescribed_sources) {
     packages.Add(PrescribedSources::Initialize(pin.get()));
