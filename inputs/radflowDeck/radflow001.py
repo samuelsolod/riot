@@ -611,15 +611,33 @@ def setup_regions(riot, args, geo, bubble_file):
 
 def setup_ionization(riot, args):
     riot.input("ionization",
-               root_tol=1e-3,
+               root_tol=1e-6,
                fully_ionized=False,
                electron_ion_coupling=args.electron_ion_coupling,
+               electron_ion_coupling_model="landau_spitzer",
+               coulomb_logarithm="brysk",
                electron_thermal_conduction=args.electron_conduction,
+               electron_conductivity_model="spitzer_volume_average_arithmetic",
                ion_thermal_conduction=args.ion_conduction,
+               ion_conductivity_model="braginskii",
+               # Conduction dt: limit the fractional T_e change per step, ignoring cells
+               # colder than T_scale_floor (the 1 K default lets cold cells set dt)
+               timestep_control="relative",
+               fractional_change_scale=0.1,
+               T_scale_floor=OPAC_TEMP_MIN,
+               # Newton solve for conduction
+               conduction_nonlinear_tolerance=1e-6,
+               conduction_nonlinear_max_iterations=50,
+               conduction_linear_forcing=True,    # adaptive linear tolerance
+               conduction_print_nonlinear=True,   # turn off once convergence looks good
                plasma_viscosity=args.viscosity)
-    # BiCGSTAB (multigrid preconditioned) used by the conduction steps
+    # BiCGSTAB (multigrid preconditioned) used by each Newton step. The tolerance must be
+    # relative: "residual_tolerance" alone is absolute (erg/cc) and not reachable here.
+    # conduction_linear_forcing overrides relative_residual_tolerance when it is on.
     riot.input("ionization/linear_solver_params",
-               residual_tolerance=1.0e-8,
+               relative_residual_tolerance=1.0e-8,
+               absolute_residual_tolerance=1.0e-20,
+               volume_weight=True,
                max_coarsenings=10000,
                precondition=True,
                max_iterations=200,
